@@ -82,6 +82,17 @@ pub struct SaveData {
     /// 点击等待时各消息层的再现标签。字形图集不可序列化，读档后重放这些标签。
     #[serde(default)]
     pub message_text: Option<MessageTextSnapshot>,
+    /// Ancestor click/key waits suspended by nested menu calls when `[save]` ran.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parked_input_waits: Vec<ParkedInputWait>,
+}
+
+/// Ancestor click/key wait position suspended by a nested menu call during `[save]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParkedInputWait {
+    pub script: String,
+    pub line: usize,
+    pub call_stack: Vec<CallFrameSnapshot>,
 }
 
 /// 一个消息层在存档时刻的当前页文本。
@@ -194,6 +205,7 @@ impl SaveData {
             audio: None,
             waiting_for_input: None,
             message_text: None,
+            parked_input_waits: Vec::new(),
         }
     }
 
@@ -304,6 +316,7 @@ mod tests {
             scene: Some(scene),
             waiting_for_input: None,
             message_text: None,
+            parked_input_waits: Vec::new(),
             audio: Some(AudioSnapshot {
                 bgm: Some(AudioChannelSnapshot {
                     id: "bgm".to_string(),
@@ -399,6 +412,7 @@ mod tests {
             audio: None,
             waiting_for_input: None,
             message_text: None,
+            parked_input_waits: Vec::new(),
         };
 
         assert!(checkpoint.is_ancestor_of(&data.current_script, &data.call_stack));
@@ -446,6 +460,7 @@ mod tests {
             audio: None,
             waiting_for_input: None,
             message_text: None,
+            parked_input_waits: Vec::new(),
         };
 
         let data = data.with_gameplay_checkpoint(&checkpoint);
@@ -477,6 +492,7 @@ mod tests {
             audio: None,
             waiting_for_input: None,
             message_text: None,
+            parked_input_waits: Vec::new(),
         };
         assert!(!checkpoint.is_ancestor_of(&data.current_script, &data.call_stack));
     }
@@ -546,6 +562,7 @@ mod tests {
             audio: None,
             waiting_for_input: None,
             message_text: None,
+            parked_input_waits: Vec::new(),
         };
 
         data.restore(&mut interpreter)

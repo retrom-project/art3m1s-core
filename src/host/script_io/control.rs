@@ -111,6 +111,10 @@ impl PlaybackControl {
         self.skip_allowed && (self.command_skip || self.held_skip)
     }
 
+    pub(super) fn hide_active(&self) -> bool {
+        self.hidden_layers.is_some()
+    }
+
     pub(super) fn reset_wait(&mut self) {
         self.ready_since = None;
     }
@@ -319,6 +323,13 @@ impl ScriptIoSession {
         self.publish_control_state();
     }
 
+    pub(super) fn reset_control_for_engine(&mut self) {
+        let was_avoid = self.control.avoid;
+        self.control = Default::default();
+        self.control.avoid_dirty = was_avoid;
+        self.publish_control_state();
+    }
+
     pub(super) fn stop_skip_at_unread_text(&mut self) {
         if self.control.command_skip && self.control.check_read && !self.control.skip_unread {
             self.set_command_skip(false);
@@ -397,44 +408,42 @@ impl ScriptIoSession {
         }
     }
 
-    pub(super) fn dispatch_control_event(&mut self) -> Result<bool, ProtocolError> {
-        if self.scene.is_none() {
-            return Ok(false);
-        }
-        match self.scenario_event.clone() {
-            Some(Event::KeyConfig(params)) => {
-                if let Some((role, keys)) = crate::host::input::parse_keyconfig(&params) {
+    pub(super) fn apply_control_config_event(&mut self, event: &Event) -> bool {
+        match event {
+            Event::KeyConfig(params) => {
+                if let Some((role, keys)) = crate::host::input::parse_keyconfig(params) {
                     self.control.keys.insert(role, keys);
                 }
             }
-            Some(Event::AlreadyReadConfig { mode }) => self.control.check_read = mode != 0,
-            Some(Event::AutoSaveConfig { allow }) => self.control.autosave_allow = allow,
-            Some(Event::HideConfig { allow, window }) => {
-                self.control.hide_allowed = allow;
+            Event::AlreadyReadConfig { mode } => self.control.check_read = *mode != 0,
+            Event::AutoSaveConfig { allow } => self.control.autosave_allow = *allow,
+            Event::HideConfig { allow, window } => {
+                self.control.hide_allowed = *allow;
                 if let Some(window) = window {
-                    self.control.hide_window = window;
+                    self.control.hide_window = window.clone();
                 }
                 if !allow {
                     self.set_hide(false);
                 }
             }
-            Some(Event::RightClickConfig { allow, file }) => {
-                self.control.right_click_allowed = allow;
+            Event::RightClickConfig { allow, file } => {
+                self.control.right_click_allowed = *allow;
                 if file.as_ref().is_some_and(|file| !file.is_empty()) {
-                    self.control.right_click_file = file;
+                    self.control.right_click_file = file.clone();
                 }
             }
-            Some(Event::AvoidConfig { file, windowbutton }) => {
-                self.control.avoid_asset =
-                    file.and_then(|file| self.scene.as_ref()?.resolve_asset_key(&file).ok());
-                self.control.avoid_windowbutton = windowbutton.clamp(0, 2);
+            Event::AvoidConfig { file, windowbutton } => {
+                self.control.avoid_asset = file
+                    .as_deref()
+                    .and_then(|file| self.scene.as_ref()?.resolve_asset_key(file).ok());
+                self.control.avoid_windowbutton = (*windowbutton).clamp(0, 2);
                 if self.control.avoid {
                     self.set_avoid(self.control.avoid_asset.is_some());
                     self.control.avoid_dirty = true;
                 }
             }
-            Some(Event::SkipConfig { allow, skip_unread }) => {
-                if let Some(allow) = allow {
+            Event::SkipConfig { allow, skip_unread } => {
+                if let Some(allow) = *allow {
                     let control_changed =
                         allow != self.control.skip_allowed && self.control.held_skip;
                     self.control.skip_allowed = allow;
@@ -450,30 +459,30 @@ impl ScriptIoSession {
                         });
                     }
                 }
-                if let Some(unread) = skip_unread {
+                if let Some(unread) = *skip_unread {
                     self.control.skip_unread = unread;
                 }
             }
-            Some(Event::AutoModeConfig {
+            Event::AutoModeConfig {
                 allow,
                 layer,
                 stopbyclick,
                 stopbystop,
                 syncse,
-            }) => {
-                if layer != self.control.auto_layer {
+            } => {
+                if layer != &self.control.auto_layer {
                     self.set_auto_layer(self.control.auto_layer.as_deref(), false);
-                    self.control.auto_layer = layer;
+                    self.control.auto_layer = layer.clone();
                 }
-                self.control.auto_allowed = allow;
-                if let Some(value) = stopbyclick {
+                self.control.auto_allowed = *allow;
+                if let Some(value) = *stopbyclick {
                     self.control.stop_on_click = value;
                 }
-                if let Some(value) = stopbystop {
+                if let Some(value) = *stopbystop {
                     self.control.stop_on_stop = value;
                 }
                 if let Some(value) = syncse {
-                    self.control.auto_sync = value;
+                    self.control.auto_sync = value.clone();
                 }
                 if !allow {
                     self.set_auto(false);
@@ -481,30 +490,51 @@ impl ScriptIoSession {
                     self.publish_control_state();
                 }
             }
-            Some(Event::AutoSkipDisable) => {
+            Event::AutoSkipDisable => {
                 self.set_auto(false);
                 self.set_command_skip(false);
             }
-            Some(Event::Exec { command, mode }) if command == "skip" => {
-                self.set_command_skip(mode.map_or(!self.control.command_skip, |mode| mode != 0));
-            }
-            Some(Event::Exec { command, mode }) if command == "automode" => {
-                self.set_auto(mode.unwrap_or(1) != 0);
-            }
-            Some(Event::Exec { command, .. }) if command == "hide" => {
-                self.set_hide(self.control.hidden_layers.is_none());
-            }
-            Some(Event::Exec { command, .. }) if command == "backlog" => {
-                self.queue_mode_handler("backlogin");
-            }
-            Some(Event::Exec { command, .. }) if command == "rclick" => {
-                if !self.right_click()
-                    && let Some(scene) = self.scene.as_mut()
-                {
-                    scene.queue_global_handler("push", "2", &[("key", "2"), ("type", "click")]);
+            _ => return false,
+        }
+        true
+    }
+
+    pub(super) fn dispatch_control_event(&mut self) -> Result<bool, ProtocolError> {
+        if self.scene.is_none() {
+            return Ok(false);
+        }
+        let Some(event) = self.scenario_event.clone() else {
+            return Ok(false);
+        };
+        if !self.apply_control_config_event(&event) {
+            match event {
+                Event::Exec { command, mode } if command == "skip" => {
+                    self.set_command_skip(
+                        mode.map_or(!self.control.command_skip, |mode| mode != 0),
+                    );
                 }
+                Event::Exec { command, mode } if command == "automode" => {
+                    self.set_auto(mode.unwrap_or(1) != 0);
+                }
+                Event::Exec { command, .. } if command == "hide" => {
+                    self.set_hide(self.control.hidden_layers.is_none());
+                }
+                Event::Exec { command, .. } if command == "backlog" => {
+                    self.queue_mode_handler("backlogin");
+                }
+                Event::Exec { command, .. } if command == "rclick" => {
+                    if !self.right_click()
+                        && let Some(scene) = self.scene.as_mut()
+                    {
+                        scene.queue_global_handler(
+                            "push",
+                            "2",
+                            &[("key", "2"), ("type", "click")],
+                        );
+                    }
+                }
+                _ => return Ok(false),
             }
-            _ => return Ok(false),
         }
         self.resume_scenario()?;
         Ok(true)

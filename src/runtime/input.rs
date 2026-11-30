@@ -1132,7 +1132,7 @@ mod tests {
     }
 
     #[test]
-    fn upper_handler_controls_penetration_and_dispatches_bottom_to_top() {
+    fn upper_handler_controls_penetration_and_dispatches_top_to_bottom() {
         let mut compositor = Compositor::new();
         for (id, penetration) in [("lower", true), ("middle", false), ("top", false)] {
             compositor.apply_event(&Event::LayerEventHandler {
@@ -1167,7 +1167,7 @@ mod tests {
         });
         assert_eq!(
             event_dispatch_layers(&compositor, &hits, "click"),
-            vec!["middle".to_string(), "top".to_string()]
+            vec!["top".to_string(), "middle".to_string()]
         );
 
         // The middle handler stops traversal even though the lower handler
@@ -1186,7 +1186,7 @@ mod tests {
         });
         assert_eq!(
             event_dispatch_layers(&compositor, &hits, "click"),
-            vec!["lower".to_string(), "middle".to_string(), "top".to_string()]
+            vec!["top".to_string(), "middle".to_string(), "lower".to_string()]
         );
     }
 

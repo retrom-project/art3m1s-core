@@ -315,6 +315,7 @@ pub struct ScriptIoSession {
     save_file_work: Option<(save_files::SaveFileCaller, save_files::SaveFileWork)>,
     gameplay_checkpoint: Option<crate::save::GameplayCheckpoint>,
     numbered_load: Option<NumberedLoadWork>,
+    boot_script: Option<String>,
     boot_restore: Option<BootRestore>,
     project_loading: bool,
     dialog_request: Option<RequestIdentity>,
@@ -388,6 +389,7 @@ impl ScriptIoSession {
             save_file_work: None,
             gameplay_checkpoint: None,
             numbered_load: None,
+            boot_script: None,
             boot_restore: None,
             project_loading: false,
             dialog_request: None,
@@ -523,6 +525,7 @@ impl ScriptIoSession {
         self.save_file_work = None;
         self.gameplay_checkpoint = None;
         self.numbered_load = None;
+        self.boot_script = None;
         self.boot_restore = None;
         self.project_loading = false;
         self.dialog_request = None;
@@ -562,6 +565,7 @@ impl ScriptIoSession {
         let mut interpreter = self.scenario_interpreter()?;
         interpreter.boot(name)?;
         let epoch = self.replace_scenario(interpreter, MessageBody::default())?;
+        self.boot_script = Some(name.to_owned());
         self.boot_restore = Some(BootRestore::Start);
         Ok(epoch)
     }
@@ -597,6 +601,7 @@ impl ScriptIoSession {
         interpreter.boot(&project.boot_script)?;
         let epoch = self.replace_scenario(interpreter, body)?;
         self.save_prefix = save_prefix;
+        self.boot_script = Some(project.boot_script);
         self.boot_restore = Some(BootRestore::ReadTagIni);
         self.project_loading = true;
         Ok(epoch)
@@ -646,6 +651,7 @@ impl ScriptIoSession {
         self.save_file_work = None;
         self.gameplay_checkpoint = None;
         self.numbered_load = None;
+        self.boot_script = None;
         self.boot_restore = None;
         self.project_loading = false;
         self.dialog_request = None;
@@ -1184,6 +1190,7 @@ impl ScriptIoSession {
         {
             return self.interpreter_request();
         }
+        self.sync_script_status()?;
         if self.frame_handler_due {
             self.frame_handler_due = false;
             if self
@@ -1193,6 +1200,7 @@ impl ScriptIoSession {
             {
                 return self.interpreter_request();
             }
+            self.sync_script_status()?;
         }
         if self.interpreter.pending_host_io().is_some() {
             return self.interpreter_request();
@@ -1215,6 +1223,7 @@ impl ScriptIoSession {
         }
         match self.event_filter.take() {
             Some(EventFilterWork::Queued(name, params)) => {
+                self.sync_script_status()?;
                 return match self.interpreter.host_event_filter_task(&name, &params) {
                     Ok(Some(task)) => self.step_event_filter(task, None),
                     Ok(None) => self.finish_event_filter(EventFilterDecision::DispatchDefault),
@@ -1238,10 +1247,18 @@ impl ScriptIoSession {
             return Ok(ScenarioStep::Continue);
         }
         self.dispatch_scene_handlers()?;
+        self.sync_script_status()?;
         if self.completed {
             return Ok(ScenarioStep::Progress(ScriptIoProgress::Completed));
         }
         if self.scenario_event.is_some() {
+            return Ok(ScenarioStep::Progress(ScriptIoProgress::Event));
+        }
+        if self
+            .scene
+            .as_ref()
+            .is_some_and(scene::SceneIo::script_forced_stop)
+        {
             return Ok(ScenarioStep::Progress(ScriptIoProgress::Event));
         }
         match self.interpreter.step()? {
@@ -1452,7 +1469,32 @@ impl ScriptIoSession {
                 return Ok(ScenarioStep::Progress(progress));
             }
         };
-        match self.interpreter.finish_host_save_hook() {
+        let mut save_hook_events = Vec::new();
+        let hook_result = self.interpreter.finish_host_save_hook_with(|event| {
+            if matches!(
+                event,
+                Event::DebugConfig { .. }
+                    | Event::DebugPrint { .. }
+                    | Event::KeyConfig(_)
+                    | Event::AlreadyReadConfig { .. }
+                    | Event::AutoSaveConfig { .. }
+                    | Event::HideConfig { .. }
+                    | Event::RightClickConfig { .. }
+                    | Event::AvoidConfig { .. }
+                    | Event::SkipConfig { .. }
+                    | Event::AutoModeConfig { .. }
+                    | Event::AutoSkipDisable
+            ) {
+                save_hook_events.push(event);
+                true
+            } else {
+                false
+            }
+        });
+        for event in save_hook_events {
+            self.apply_save_hook_event(event);
+        }
+        match hook_result {
             Ok(IoProgress::Completed) => {}
             Ok(IoProgress::Waiting) => {
                 self.save_work = Some(SaveWork::Hook { key, automatic });
@@ -1469,7 +1511,11 @@ impl ScriptIoSession {
             && checkpoint.is_ancestor_of(&save.current_script, &save.call_stack)
             && save.call_stack[checkpoint.call_stack.len()].return_line == checkpoint.line
         {
-            save = save.with_gameplay_checkpoint(checkpoint);
+            save.parked_input_waits.push(crate::save::ParkedInputWait {
+                script: checkpoint.script.clone(),
+                line: checkpoint.line,
+                call_stack: checkpoint.call_stack.clone(),
+            });
         }
         let mut shader_assets = None;
         let mut layer_edits = Ok(scene::EditSnapshot::new());
@@ -1988,16 +2034,32 @@ impl ScriptIoSession {
         let mut variables = self.interpreter.variables();
         variables.restore_local_snapshot(&save.variables);
         self.interpreter.restore_variables(variables);
+        for parked in save.parked_input_waits {
+            self.interpreter.restore_parked_input_wait(
+                parked.script,
+                parked.line,
+                parked.call_stack.into_iter().map(Into::into).collect(),
+            );
+        }
         if save
             .waiting_for_input
             .unwrap_or_else(|| crate::save::saved_position_resumes_input_wait(&self.interpreter))
         {
             self.interpreter.hold_queued_input_wait();
         }
+        let restored_message_layer = save
+            .message_text
+            .as_ref()
+            .and_then(|snapshot| snapshot.active_layer.clone())
+            .unwrap_or_default();
         if let Some(scene) = &mut self.scene {
             scene.restore_snapshot(save.scene, shaders, edits, self.frame);
             scene.restore_text(save.message_text);
         }
+        self.interpreter.set_variable(
+            "s.current_message_layer",
+            asb_interpreter::Value::String(restored_message_layer),
+        );
         self.translations.clear(&mut self.transport);
         self.audio.commit_restore(audio, &mut self.transport)?;
         self.gameplay_checkpoint = None;
@@ -2078,16 +2140,88 @@ impl ScriptIoSession {
         Ok(ScenarioStep::Progress(ScriptIoProgress::EventFilterReady))
     }
 
+    fn apply_save_hook_event(&mut self, event: Event) {
+        match event {
+            Event::DebugPrint { data, .. } => {
+                diagnostic::script_log(&mut self.transport, "debug", &data);
+            }
+            Event::DebugConfig { .. } => {}
+            other => {
+                self.apply_control_config_event(&other);
+            }
+        }
+    }
+
+    fn compute_script_status(&self) -> u8 {
+        use asb_interpreter::event::WaitReason;
+        if !matches!(self.shutdown, Shutdown::Open)
+            || matches!(self.scenario_event, Some(Event::Exit))
+        {
+            return 14;
+        }
+        if self.dialog_request.is_some() {
+            return 9;
+        }
+        if self.http.is_pending() {
+            return 8;
+        }
+        if self.control.hide_active() {
+            return 5;
+        }
+        match &self.scenario_event {
+            None => 0,
+            Some(Event::Trans { .. }) => 2,
+            Some(Event::Wait {
+                reason: WaitReason::SceneTransition | WaitReason::LayerTweens { .. },
+            }) => 2,
+            Some(Event::Wait {
+                reason: WaitReason::Stop { reason: Some(r) },
+            }) if r == "video" => 7,
+            Some(Event::Wait {
+                reason: WaitReason::Stop { reason: Some(r) },
+            }) if r == "trans" || r.starts_with("tween:") => 2,
+            Some(Event::Wait {
+                reason: WaitReason::Stop { .. },
+            }) => 3,
+            Some(Event::Wait {
+                reason: WaitReason::Generic | WaitReason::Generic0,
+            }) => 1,
+            Some(Event::Wait {
+                reason: WaitReason::Timed { input: 1, .. },
+            }) => 1,
+            Some(Event::Wait {
+                reason: WaitReason::Timed { .. },
+            }) => 4,
+            Some(Event::Wait { .. }) => 3,
+            Some(_) => 0,
+        }
+    }
+
+    fn sync_script_status(&mut self) -> Result<(), ScriptIoError> {
+        let computed = self.compute_script_status();
+        let wake = self
+            .scene
+            .as_ref()
+            .is_some_and(|scene| scene.sync_script_status(computed));
+        if wake && matches!(self.scenario_event, Some(Event::Wait { .. })) {
+            self.transition = None;
+            self.resume_scenario()?;
+        }
+        Ok(())
+    }
+
     fn reject_event_filter(
         &mut self,
         error: impl fmt::Display,
     ) -> Result<ScenarioStep, ScriptIoError> {
+        let message = format!("eventFilter error: {error}");
         self.interpreter
             .engine_context()
             .lock()
             .unwrap()
             .callbacks
-            .debug(0, &format!("eventFilter error: {error}"), false);
+            .debug(0, &message, false);
+        diagnostic::script_log(&mut self.transport, "error", &message);
         self.finish_event_filter(EventFilterDecision::Rejected)
     }
 

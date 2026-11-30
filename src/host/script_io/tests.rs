@@ -2873,7 +2873,7 @@ function close() trace..=';close' end
 }
 
 #[test]
-fn numbered_save_from_a_menu_reloads_the_story_wait_with_the_save_hook_values() {
+fn numbered_save_from_a_menu_resumes_post_save_load_branch_with_cleared_temps() {
     let (mut saver, epoch, mut host) = playback_project(
         br#"*top
 [var name=story_state data=7]
@@ -2887,19 +2887,23 @@ function capture(e,p)
     assert(p.file=='slot')
     e:enqueueTag{'var',name='memsave.marker',data='saved'}
 end
-__engine:setEventHandler{onSave='capture'}
+function on_load(e,p)
+    assert(p.file=='slot')
+    e:tag{'lyc',id='zzzzzzzz',color='FF000000',width=4,height=4}
+end
+__engine:setEventHandler{onSave='capture',onLoad='on_load'}
 [/lua]
 "#,
     );
     host.asset(
         "menu.iet",
-        b"*top\n[var name=story_state data=99]\n[wt0]\n[save file=slot]\n[stop]\n",
+        b"*top\n[var name=t.saving data=1]\n[wt0]\n[save file=slot]\n[if estimate=\"$t.saving == 0\"]\n[lydel id=zzzzzzzz]\n[return]\n[/if]\n[stop]\n",
     );
     host.asset("load.iet", b"*top\n[load file=slot]\n[stop]\n");
     drive_playback_boot(&mut saver, &mut host);
     assert!(saver.at_input_wait());
     let drive = |session: &mut ScriptIoSession, host: &mut MemoryHost, frame| {
-        for _ in 0..2048 {
+        for _ in 0..8192 {
             if session.step_queued_frame(frame).unwrap() == ScriptIoProgress::Event {
                 return;
             }
@@ -2916,9 +2920,10 @@ __engine:setEventHandler{onSave='capture'}
     drive(&mut saver, &mut host, playback_frame(3, 2));
     let save: crate::save::SaveData =
         serde_json::from_slice(&host.files[&("save".into(), "slot".into())].1).unwrap();
-    assert_eq!(save.current_script, "boot.iet");
-    assert_eq!(save.waiting_for_input, Some(true));
-    assert!(save.call_stack.is_empty());
+    assert_eq!(save.current_script, "menu.iet");
+    assert_eq!(save.waiting_for_input, Some(false));
+    assert_eq!(save.call_stack.len(), 1);
+    assert_eq!(save.call_stack[0].script, "boot.iet");
     assert_eq!(
         save.variables.get("story_state"),
         Some(&asb_interpreter::Value::Int(7))
@@ -2927,30 +2932,23 @@ __engine:setEventHandler{onSave='capture'}
         save.variables.get("memsave.marker"),
         Some(&asb_interpreter::Value::String("saved".into()))
     );
+    assert_eq!(save.variables.get("t.saving"), None);
 
-    for waiting_for_input in [Some(true), None] {
-        let mut fixture = save.clone();
-        fixture.waiting_for_input = waiting_for_input;
-        host.files.insert(
-            ("save".into(), "slot".into()),
-            (1, serde_json::to_vec(&fixture).unwrap()),
-        );
-        let mut loader = session(2, TransportLimits::default(), 4096);
-        let epoch = loader
-            .open_queued_project(
-                b"[WINDOWS]\nWIDTH=320\nHEIGHT=200\nBOOT=load.iet\n",
-                "windows",
-                None,
-            )
-            .unwrap();
-        drive(&mut loader, &mut host, playback_frame(1, 0));
-        let globals = loader.interpreter().lua().globals();
-        assert_eq!(loader.interpreter().current_script(), Some("boot.iet"));
-        assert!(!globals.get::<bool>("advanced").unwrap());
-        submit_playback_keys(&mut loader, epoch, &[(13, true)]);
-        drive(&mut loader, &mut host, playback_frame(2, 1));
-        assert!(globals.get::<bool>("advanced").unwrap());
-    }
+    let mut loader = session(2, TransportLimits::default(), 4096);
+    let epoch = loader
+        .open_queued_project(
+            b"[WINDOWS]\nWIDTH=320\nHEIGHT=200\nBOOT=load.iet\n",
+            "windows",
+            None,
+        )
+        .unwrap();
+    drive(&mut loader, &mut host, playback_frame(1, 0));
+    let globals = loader.interpreter().lua().globals();
+    assert_eq!(loader.interpreter().current_script(), Some("boot.iet"));
+    assert!(!globals.get::<bool>("advanced").unwrap());
+    submit_playback_keys(&mut loader, epoch, &[(13, true)]);
+    drive(&mut loader, &mut host, playback_frame(2, 1));
+    assert!(globals.get::<bool>("advanced").unwrap());
 }
 
 #[test]
@@ -4823,7 +4821,7 @@ end)
         );
         assert!(waiting_for_click(&session));
     }
-    assert_eq!(globals.get::<String>("trace").unwrap(), "+bt");
+    assert_eq!(globals.get::<String>("trace").unwrap(), "+tb");
     assert_eq!(globals.get::<u32>("attempts").unwrap(), 1);
 
     globals.set("reject_bottom", true).unwrap();
@@ -4837,7 +4835,7 @@ end)
         session.step_queued_frame(frame(3)).unwrap(),
         ScriptIoProgress::Event
     );
-    assert_eq!(globals.get::<String>("trace").unwrap(), "+bt-a");
+    assert_eq!(globals.get::<String>("trace").unwrap(), "+tb-a");
     assert_eq!(globals.get::<u32>("attempts").unwrap(), 1);
     assert!(matches!(
         session.pending_event(),
@@ -4970,7 +4968,7 @@ end
         )
         .unwrap();
     let mut candidates = Vec::new();
-    for _ in 0..1024 {
+    for _ in 0..8192 {
         match session.step().unwrap() {
             ScriptIoProgress::Event => {
                 assert!(
@@ -4994,6 +4992,80 @@ end
             if key.starts_with("tiles/") && request.identity.service == IO_STAT {
                 candidates.push(key.to_owned());
             }
+            session.submit_replies(&[host.complete(&request)]).unwrap();
+        }
+    }
+    panic!("scenario did not reach its final caption");
+}
+
+#[test]
+fn lua_sync_layer_tags_are_visible_to_get_layer_info_within_same_calllua() {
+    let mut session = session(1, TransportLimits::default(), 4096);
+    let mut host = MemoryHost::default();
+    let png = png_bytes(11, 7, &[255; 11 * 7 * 4]);
+    host.asset("ui/btn_back_1.png", &png);
+    host.asset(
+        "boot.iet",
+        br#"*top
+[calllua function=build_and_query]
+[caption data=done]
+[lua]
+function build_and_query(e)
+  e:tag{'lyc', id='100.63.2', file='ui/btn_back_1.png'}
+  e:tag{'lyprop', id='100.63.2', left='1202', top='642', alpha='0'}
+  -- Deferred lydel must NOT hide the layer from a synchronous query in this call.
+  e:enqueueTag{'lydel', id='100.63.2'}
+  e:tag{'var', name='t.li.visible', data='0'}
+  e:tag{'var', name='t.li', system='get_layer_info', id='100.63.2'}
+  assert(e:var('t.li.visible') == '1', 'expected visible=1, got ' .. tostring(e:var('t.li.visible')))
+  assert(e:var('t.li.alpha') == '0', 'expected alpha=0, got ' .. tostring(e:var('t.li.alpha')))
+  assert(e:var('t.li.left') == '1202', 'expected left=1202, got ' .. tostring(e:var('t.li.left')))
+  assert(e:var('t.li.top') == '642', 'expected top=642, got ' .. tostring(e:var('t.li.top')))
+  assert(e:var('t.li.width') == '11', 'expected width=11, got ' .. tostring(e:var('t.li.width')))
+  assert(e:var('t.li.height') == '7', 'expected height=7, got ' .. tostring(e:var('t.li.height')))
+
+  -- Synchronous lydel must take effect immediately in the same calllua.
+  e:tag{'lyc', id='100.99', width='20', height='10', color='FF000000'}
+  e:tag{'var', name='t.tmp.visible', data='0'}
+  e:tag{'var', name='t.tmp', system='get_layer_info', id='100.99'}
+  assert(e:var('t.tmp.visible') == '1')
+  e:tag{'lydel', id='100.99'}
+  e:tag{'var', name='t.gone.visible', data='0'}
+  e:tag{'var', name='t.gone', system='get_layer_info', id='100.99'}
+  assert(e:var('t.gone.visible') == '0')
+
+  -- Queued calllua before a later synchronous lydel must still see the layer.
+  e:tag{'lyc', id='100.77', width='5', height='6', color='FF000000'}
+  e:tag{'calllua', ['function']='check_nested'}
+  e:tag{'lydel', id='100.77'}
+end
+
+function check_nested(e)
+  e:tag{'var', name='t.nested.visible', data='0'}
+  e:tag{'var', name='t.nested', system='get_layer_info', id='100.77'}
+  assert(e:var('t.nested.visible') == '1', 'nested calllua must see layer before later lydel')
+end
+[/lua]
+"#,
+    );
+    session
+        .open_queued_project(
+            b"[WINDOWS]\nWIDTH=1280\nHEIGHT=720\nBOOT=boot.iet\n",
+            "windows",
+            None,
+        )
+        .unwrap();
+    for _ in 0..8192 {
+        match session.step().unwrap() {
+            ScriptIoProgress::Event => {
+                assert!(
+                    matches!(session.pending_event(), Some(Event::Caption { data }) if data == "done")
+                );
+                return;
+            }
+            progress => assert_eq!(progress, ScriptIoProgress::Waiting),
+        }
+        for request in requests(&mut session) {
             session.submit_replies(&[host.complete(&request)]).unwrap();
         }
     }
@@ -6995,4 +7067,256 @@ fn resource_limits_and_invalid_keys_complete_without_physical_io_or_false_succes
             .get::<bool>("done")
             .unwrap()
     );
+}
+
+#[test]
+fn save_hook_allows_non_blocking_control_and_debug_tags() {
+    let mut session = session(1, TransportLimits::default(), 8192);
+    session
+        .open_scenario(
+            br#"
+*main
+[save file=slot]
+[caption data=after]
+[return]
+[lua]
+function on_save(e, p)
+    e:tag{'debugprint', data='saving:'..(p.file or '')}
+    e:tag{'autosave', allow='0'}
+    e:tag{'var', name='saved_file', data=p.file or ''}
+end
+__engine:setEventHandler{onSave='on_save'}
+[/lua]
+"#,
+            "save-control",
+            "main",
+        )
+        .unwrap();
+    let mut host = MemoryHost::default();
+    assert_eq!(session.step().unwrap(), ScriptIoProgress::Event);
+    session.submit_save().unwrap();
+    let mut writes = 0;
+    for _ in 0..32 {
+        match session.step().unwrap() {
+            ScriptIoProgress::Waiting => {
+                for request in requests(&mut session) {
+                    if request.identity.service.domain == Domain::Io
+                        && request.identity.service.kind == 4
+                    {
+                        writes += 1;
+                    }
+                    session.submit_replies(&[host.complete(&request)]).unwrap();
+                }
+            }
+            ScriptIoProgress::SaveReady => break,
+            other => panic!("unexpected progress: {other:?}"),
+        }
+    }
+    assert!(matches!(session.take_save_result(), Some(SaveResult::Written)));
+    assert!(writes >= 3);
+    assert_eq!(
+        session
+            .interpreter()
+            .get_variable("saved_file")
+            .map(|v| v.as_string()),
+        Some("slot".into())
+    );
+}
+
+#[test]
+fn script_status_and_tween_event_filter_follow_artemis_semantics() {
+    let mut session = session(1, TransportLimits::default(), 4096);
+    let mut host = MemoryHost::default();
+    host.asset(
+        "boot.iet",
+        br#"*top
+[lyc id=toast width=10 height=10 color=ffffff]
+[lytween id=toast param=alpha from=255 to=0 time=50 handler=forcedcalllua function=on_toast_done]
+[stop]
+[calllua function=after_wake]
+[stop]
+[lua]
+observed_stop = 0
+toast_fired = ''
+woke = false
+function on_toast_done(e, t)
+    toast_fired = t.id or 'missing'
+end
+function after_wake(e)
+    woke = true
+end
+__engine:setEventFilter(function(e, name, p)
+    if name == 'lytween' and p.handler == 'forcedcalllua' then
+        observed_stop = e:getScriptStatus()
+        rawget(_G, rawget(p, 'function'))(e, p)
+        e:setScriptStatus(0)
+        return 1
+    end
+    return 0
+end)
+[/lua]
+"#,
+    );
+    session
+        .open_queued_project(
+            b"[WINDOWS]\nWIDTH=320\nHEIGHT=200\nBOOT=boot.iet\n",
+            "windows",
+            None,
+        )
+        .unwrap();
+    let frame = |id, ms: u64| HostFrame {
+        id,
+        monotonic_ns: ms * 1_000_000,
+        utc_unix_ms: 0,
+        utc_offset_minutes: 0,
+    };
+    let mut last_p = ScriptIoProgress::Waiting;
+    for _ in 0..1024 {
+        last_p = session.step_queued_frame(frame(1, 1)).unwrap();
+        if last_p == ScriptIoProgress::Event {
+            break;
+        }
+        for request in requests(&mut session) {
+            session.submit_replies(&[host.complete(&request)]).unwrap();
+        }
+    }
+    assert_eq!(last_p, ScriptIoProgress::Event, "pending={:?}", session.pending_event());
+    assert_eq!(
+        session.step_queued_frame(frame(2, 100)).unwrap(),
+        ScriptIoProgress::Event
+    );
+    let globals = session.interpreter().lua().globals();
+    assert_eq!(globals.get::<i32>("observed_stop").unwrap(), 3);
+    assert_eq!(globals.get::<String>("toast_fired").unwrap(), "toast");
+    assert!(globals.get::<bool>("woke").unwrap());
+}
+
+#[test]
+fn reset_tag_reboots_project_preserving_lua_globals_and_global_vars() {
+    let mut session = session(1, TransportLimits::default(), 4096);
+    let mut host = MemoryHost::default();
+    host.asset(
+        "boot.iet",
+        br#"*top
+[calllua function=on_boot]
+[stop]
+[lua]
+boot_count = 0
+function on_boot(e)
+    boot_count = boot_count + 1
+    if not systemreset then
+        e:tag{"var", name="g.persisted", data="42"}
+        e:tag{"var", name="f.ephemeral", data="99"}
+        e:tag{"lyc2", id="stale_layer", color="0xff0000", width="10", height="10"}
+        e:tag{"splay", file="bgm01.ogg"}
+        systemreset = true
+        e:tag{"reset"}
+    else
+        saw_systemreset = true
+        saw_global = e:var("g.persisted")
+        saw_local = e:var("f.ephemeral")
+        e:tag{"lyc2", id="title_layer", color="0x00ff00", width="20", height="20"}
+    end
+end
+[/lua]
+"#,
+    );
+    session
+        .open_queued_project(
+            b"[WINDOWS]\nWIDTH=320\nHEIGHT=200\nBOOT=boot.iet\n",
+            "windows",
+            None,
+        )
+        .unwrap();
+    let frame = |id, ms: u64| HostFrame {
+        id,
+        monotonic_ns: ms * 1_000_000,
+        utc_unix_ms: 0,
+        utc_offset_minutes: 0,
+    };
+    let mut saw_stop_all = false;
+    let mut last_p = ScriptIoProgress::Waiting;
+    for _ in 0..1024 {
+        last_p = session.step_queued_frame(frame(1, 1)).unwrap();
+        let mut bytes = vec![0; session.state().control.bytes];
+        let polled = session.poll_events(&mut bytes);
+        assert_eq!(polled.written_bytes, bytes.len());
+        if bytes.windows(8).any(|w| w == b"stop_all") {
+            saw_stop_all = true;
+        }
+        for request in decode_requests(&bytes) {
+            session.submit_replies(&[host.complete(&request)]).unwrap();
+        }
+        if last_p == ScriptIoProgress::Event {
+            break;
+        }
+    }
+    assert_eq!(last_p, ScriptIoProgress::Event, "pending={:?}", session.pending_event());
+    assert!(saw_stop_all, "reset must stop active audio tracks");
+    let globals = session.interpreter().lua().globals();
+    assert_eq!(globals.get::<i32>("boot_count").unwrap(), 2);
+    assert!(globals.get::<bool>("saw_systemreset").unwrap());
+    assert_eq!(globals.get::<String>("saw_global").unwrap(), "42");
+    assert_eq!(globals.get::<String>("saw_local").unwrap(), "0");
+    let scene = session.scene.as_ref().unwrap().save_snapshot();
+    assert!(scene.get("stale_layer").is_none());
+    assert!(scene.get("title_layer").is_some());
+}
+
+#[test]
+fn load_restores_current_message_layer_system_variable() {
+    let (mut saver, _epoch, mut host) = playback_project(
+        br#"*top
+[chgmsg id=adv]
+[print data=hello]
+[save file=slot1]
+[calllua function=record_layer]
+Done@
+[lua]
+function record_layer(e)
+    layer_after_load = e:var("s.current_message_layer")
+end
+[/lua]
+"#,
+    );
+    drive_playback_boot(&mut saver, &mut host);
+    assert!(
+        host.files.contains_key(&("save".into(), "slot1".into())),
+        "save must exist; keys={:?}",
+        host.files.keys().collect::<Vec<_>>()
+    );
+
+    // Fresh load session whose Load screen cleared s.current_message_layer via [/chgmsg].
+    let mut loader = session(2, TransportLimits::default(), 65536);
+    host.asset(
+        "load.iet",
+        br#"*top
+[chgmsg id=menu stack=1]
+[/chgmsg]
+[load file=slot1]
+[stop]
+"#,
+    );
+    loader
+        .open_queued_project(
+            b"[WINDOWS]\nWIDTH=320\nHEIGHT=200\nBOOT=load.iet\n",
+            "windows",
+            None,
+        )
+        .unwrap();
+    for _ in 0..8192 {
+        if loader.step_queued_frame(playback_frame(1, 0)).unwrap() == ScriptIoProgress::Event {
+            break;
+        }
+        for request in requests(&mut loader) {
+            loader.submit_replies(&[host.complete(&request)]).unwrap();
+        }
+    }
+    let restored = loader
+        .interpreter()
+        .lua()
+        .globals()
+        .get::<String>("layer_after_load")
+        .unwrap();
+    assert_eq!(restored, "adv");
 }

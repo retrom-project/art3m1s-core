@@ -173,6 +173,34 @@ pub trait EngineCallbacks: Send + Sync {
         Vec::new()
     }
 
+    /// Observe a synchronous Lua `e:tag(...)` layer-state event so subsequent
+    /// `var system="get_layer_info"` calls in the same Lua invocation observe
+    /// newly created/modified/deleted/renamed layers before `tag_queue` drains.
+    fn observe_sync_layer_event(&self, _event: &crate::event::Event) {}
+
+    /// Clear pending synchronous Lua layer preview events once `tag_queue`
+    /// begins draining or Lua execution is reset.
+    fn clear_sync_layer_events(&self) {}
+
+    /// Return `(asset_key, png_candidate, exact_candidate)` entries for any
+    /// uncached texture assets needed to supply `width`/`height` for a
+    /// resumable `var system="get_layer_info"` query.
+    fn missing_layer_info_assets(&self, _id: Option<&str>) -> Vec<(String, String, String)> {
+        Vec::new()
+    }
+
+    /// Cache texture bytes fetched during a resumable `get_layer_info` query.
+    /// Returns `true` when decoded/accepted; when `false` and `final_attempt`
+    /// is false, the caller may try the fallback candidate path.
+    fn cache_layer_info_asset(
+        &self,
+        _key: &str,
+        _bytes: Option<&[u8]>,
+        _final_attempt: bool,
+    ) -> bool {
+        false
+    }
+
     /// 枚举宿主可用字体族（`var system="get_font"`）。参数对应 monospace /
     /// vertical 过滤。默认空列表（非 Windows 行为）。
     fn get_font_list(&self, _monospace: bool, _vertical: bool) -> Vec<String> {
@@ -414,6 +442,19 @@ pub struct EngineContext {
     pub(crate) immediate_tag_count: usize,
     /// 单调的 Lua 参数邮箱序号，避免同一逻辑帧内多个嵌套表互相覆盖。
     pub(crate) enqueue_params_serial: u64,
+    /// 单调的同步 `e:tag({"call", ...})` 帧序号，用于将 Lua 内同步压入的
+    /// 调用方延迟队列与 `flush_tag_queue()` 时的 `QueuedCallBarrier` 配对。
+    pub(crate) sync_call_serial: u64,
+    /// Lua 单次调用内尚未被匹配 `e:tag({"return"})` 关闭的同步 `e:tag({"call"})`
+    /// 帧及其暂存的调用方 `e:enqueueTag` 延迟队列。
+    ///
+    /// 官方 Artemis（`CScriptContext`）中，每个脚本调用帧持有独立的
+    /// `reservedCommands`（`e:enqueueTag` 队列）：
+    /// - `e:tag({"call", ...})` 立即把调用方帧（含其未执行延迟标签）压栈，
+    ///   为被调帧建立空的延迟队列与局部作用域；
+    /// - `e:tag({"return"})` 立即丢弃被调帧尚未执行的延迟标签，恢复调用方帧的
+    ///   延迟队列、调用栈与局部作用域。
+    pub(crate) sync_call_deferred_stack: Vec<(u64, Vec<(String, HashMap<String, String>)>)>,
     /// 待设置的事件处理器
     pub event_handlers: HashMap<String, String>,
     /// 事件过滤器函数（由 e:setEventFilter 设置）
@@ -449,6 +490,9 @@ pub struct EngineContext {
     /// 当前脚本等待原因表（getScriptWaitReason 的数据源）。键按文档：
     /// time / textTween / textClearTween / sound / video；无等待时为 None。
     pub wait_reason_info: Option<HashMap<String, String>>,
+    /// Whether synchronous `e:tag(...)` layer preview events have been reported
+    /// to callbacks and must be cleared once `tag_queue` begins draining.
+    pub(crate) has_sync_layer_preview: bool,
 }
 
 /// 文件读取器：给定虚拟路径返回原始字节。与
@@ -457,6 +501,8 @@ pub struct EngineContext {
 pub type FileReader = Arc<dyn Fn(&str) -> crate::error::Result<Vec<u8>> + Send + Sync>;
 
 pub(crate) const MESSAGE_LAYER_STATE_PREAPPLIED: &str = "__art3m1s_message_layer_state_preapplied";
+pub(crate) const SYNC_CALL_ID_KEY: &str = "__art3m1s_sync_call_id";
+pub(crate) const LITERAL_TAG_PARAMS_KEY: &str = "__art3m1s_literal_params";
 
 impl EngineContext {
     pub fn new(callbacks: Box<dyn EngineCallbacks + Send + Sync>) -> Self {
@@ -467,6 +513,8 @@ impl EngineContext {
             tag_queue: Vec::new(),
             immediate_tag_count: 0,
             enqueue_params_serial: 0,
+            sync_call_serial: 0,
+            sync_call_deferred_stack: Vec::new(),
             event_handlers: HashMap::new(),
             event_filter: None,
             log_filter: None,
@@ -477,8 +525,15 @@ impl EngineContext {
             pending_stack_override: None,
             scripts_view: HashMap::new(),
             wait_reason_info: None,
+            has_sync_layer_preview: false,
         }
     }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct MemorySaveSnapshot {
+    script_stack: Vec<(String, usize)>,
+    variables: Option<crate::variable::VariableStore>,
 }
 
 /// Engine API 对象（注入到 Lua 的第一个参数）
@@ -613,7 +668,7 @@ impl UserData for EngineApi {
         });
 
         // e:tag{"lyc", id="0", file="bg"}
-        methods.add_method("tag", |_lua, this, args: mlua::MultiValue| {
+        methods.add_method("tag", |lua, this, args: mlua::MultiValue| {
             if let Some(Value::Table(t)) = args.into_iter().next() {
                 let tag_name: String = t.get(1).unwrap_or_default();
                 let mut params = HashMap::new();
@@ -692,6 +747,118 @@ impl UserData for EngineApi {
                             store.pop_message_layer();
                         }
                         params.insert(MESSAGE_LAYER_STATE_PREAPPLIED.to_string(), "1".to_string());
+                    } else if tag_name == "call" {
+                        // `e:tag({"call", ...})` 在官方 Artemis 中同步切换当前脚本帧、
+                        // 压入局部作用域（writelocal=1）并隔离帧内 `e:enqueueTag` 队列。
+                        // 这样紧随其后的 `e:getScriptStack()` 能立即看到新帧（例如
+                        // `btn_on` 读取 `e[#e - 1].file` 定位调用脚本），且被调帧内
+                        // 入队的延迟标签在未执行前遇到 `e:tag({"return"})` 时会随帧丢弃。
+                        let (resolved_file, resolved_label) = if let Some(vars) = &ctx.variables {
+                            let store = vars.lock().unwrap();
+                            let eval = crate::expression::ExpressionEvaluator::new(&store);
+                            let file = params
+                                .get("file")
+                                .map(|raw| eval.resolve_param_str(raw))
+                                .transpose()
+                                .map_err(mlua::Error::external)?;
+                            let label = match params.get("label") {
+                                Some(raw) => eval
+                                    .resolve_param_str(raw)
+                                    .map_err(mlua::Error::external)?,
+                                None => String::new(),
+                            };
+                            (file, label)
+                        } else {
+                            (
+                                params.get("file").cloned(),
+                                params.get("label").cloned().unwrap_or_default(),
+                            )
+                        };
+
+                        let is_noop_call = resolved_label == "0"
+                            && resolved_file.as_deref().map_or(true, |value| value == "0");
+                        if !is_noop_call {
+                            let target_file = resolved_file
+                                .as_deref()
+                                .filter(|value| !value.is_empty() && *value != "0")
+                                .map(str::to_string)
+                                .or_else(|| ctx.script_stack.last().map(|(file, _)| file.clone()))
+                                .unwrap_or_default();
+                            let target_line = ctx
+                                .scripts_view
+                                .get(&target_file)
+                                .and_then(|script| script.get_label_line(&resolved_label))
+                                .unwrap_or(0);
+
+                            let split_at = ctx.immediate_tag_count.min(ctx.tag_queue.len());
+                            let saved_deferred = ctx.tag_queue.split_off(split_at);
+                            ctx.sync_call_serial = ctx.sync_call_serial.wrapping_add(1);
+                            let call_id = ctx.sync_call_serial;
+                            ctx.sync_call_deferred_stack.push((call_id, saved_deferred));
+
+                            ctx.script_stack.push((target_file, target_line));
+                            if ctx.script_stack.len() >= 2
+                                && let Some(vars) = &ctx.variables
+                            {
+                                let depth = ctx.script_stack.len() - 1;
+                                vars.lock().unwrap().push_macro_scope(depth, &HashMap::new());
+                            }
+                            if let Some(file) = resolved_file {
+                                params.insert("file".to_string(), file);
+                            }
+                            if params.contains_key("label") {
+                                params.insert("label".to_string(), resolved_label);
+                            }
+                            params.insert(SYNC_CALL_ID_KEY.to_string(), call_id.to_string());
+                        }
+                    } else if tag_name == "return" {
+                        // `e:tag({"return"})` 同步丢弃当前帧尚未执行的 `e:enqueueTag`
+                        // 延迟队列，并恢复调用方的延迟队列、脚本调用栈与局部作用域。
+                        let split_at = ctx.immediate_tag_count.min(ctx.tag_queue.len());
+                        ctx.tag_queue.truncate(split_at);
+                        if let Some((_, saved_deferred)) = ctx.sync_call_deferred_stack.pop() {
+                            ctx.tag_queue.extend(saved_deferred);
+                        }
+                        if ctx.script_stack.len() > 1 {
+                            ctx.script_stack.pop();
+                        }
+                        if let Some(vars) = &ctx.variables {
+                            let depth = ctx.script_stack.len().saturating_sub(1);
+                            vars.lock().unwrap().retain_macro_scopes(depth);
+                        }
+                    } else if matches!(
+                        tag_name.as_str(),
+                        "lyc"
+                            | "lyc2"
+                            | "lydel"
+                            | "lyprop"
+                            | "lyrename"
+                            | "lytween"
+                            | "lytweendel"
+                            | "tweenset"
+                            | "/tweenset"
+                            | "anime"
+                    ) {
+                        let events = if let Some(vars) = &ctx.variables {
+                            let mut store = vars.lock().unwrap();
+                            crate::tags::preview_sync_layer_events(
+                                &tag_name, &params, &mut store, lua,
+                            )
+                        } else {
+                            let mut empty = crate::variable::VariableStore::new();
+                            crate::tags::preview_sync_layer_events(
+                                &tag_name, &params, &mut empty, lua,
+                            )
+                        };
+                        if !events.is_empty() {
+                            for event in &events {
+                                ctx.callbacks.observe_sync_layer_event(event);
+                            }
+                            ctx.has_sync_layer_preview = true;
+                        }
+                    }
+                    if tag_name == "print" {
+                        params.insert(LITERAL_TAG_PARAMS_KEY.to_string(), "1".to_string());
                     }
                     let insert_at = ctx.immediate_tag_count.min(ctx.tag_queue.len());
                     ctx.tag_queue.insert(insert_at, (tag_name, params));
@@ -1087,6 +1254,9 @@ impl UserData for EngineApi {
                         cmd.set("line", 0)?;
                         let parameter = lua.create_table()?;
                         for (k, v) in params {
+                            if k.starts_with("__art3m1s_") {
+                                continue;
+                            }
                             parameter.set(k.as_str(), v.as_str())?;
                         }
                         cmd.set("parameter", parameter)?;
@@ -1136,6 +1306,43 @@ impl UserData for EngineApi {
             let mut ctx = this.ctx.lock().unwrap();
             ctx.pending_stack_override = Some(stack);
             Ok(())
+        });
+
+        // e:saveToMemory() -> string | nil
+        // 将当前脚本调用栈与局部变量快照序列化为内存存档字符串（供 memsave /
+        // backlogjump / sceneback 等官方宏使用）。
+        methods.add_method("saveToMemory", |lua, this, _: ()| {
+            let ctx = this.ctx.lock().unwrap();
+            let variables = ctx
+                .variables
+                .as_ref()
+                .map(|vars| vars.lock().unwrap().local_snapshot());
+            let snapshot = MemorySaveSnapshot {
+                script_stack: ctx.script_stack.clone(),
+                variables,
+            };
+            match serde_json::to_string(&snapshot) {
+                Ok(serialized) => Ok(mlua::Value::String(lua.create_string(&serialized)?)),
+                Err(_) => Ok(mlua::Value::Nil),
+            }
+        });
+
+        // e:loadFromMemory(data) -> bool
+        // 从 e:saveToMemory() 产出的内存存档字符串恢复局部变量与脚本调用栈。
+        methods.add_method("loadFromMemory", |_lua, this, data: mlua::String| {
+            let Ok(snapshot) = serde_json::from_slice::<MemorySaveSnapshot>(&data.as_bytes())
+            else {
+                return Ok(false);
+            };
+            let mut ctx = this.ctx.lock().unwrap();
+            if let (Some(saved_vars), Some(vars)) = (snapshot.variables, &ctx.variables) {
+                vars.lock().unwrap().restore_local_snapshot(&saved_vars);
+            }
+            if !snapshot.script_stack.is_empty() {
+                ctx.script_stack = snapshot.script_stack.clone();
+                ctx.pending_stack_override = Some(snapshot.script_stack);
+            }
+            Ok(true)
         });
 
         // e:getScriptWaitReason() -> table（getScriptWaitReason.txt）：
@@ -2334,6 +2541,43 @@ mod tests {
         assert!(
             ctx.lock().unwrap().log_filter.is_none(),
             "nil 应清除过滤函数"
+        );
+    }
+
+    #[test]
+    fn save_to_memory_and_load_from_memory_roundtrip() {
+        let lua = Lua::new();
+        let vars = Arc::new(Mutex::new(crate::variable::VariableStore::new()));
+        let mut engine_ctx = EngineContext::new(Box::new(ShellProbe::default()));
+        engine_ctx.variables = Some(Arc::clone(&vars));
+        engine_ctx.script_stack = vec![("story.iet".into(), 12), ("macro.iet".into(), 3)];
+        let ctx = Arc::new(Mutex::new(engine_ctx));
+        init_lua_engine_api(&lua, Arc::clone(&ctx)).unwrap();
+
+        let (restored_local, preserved_global, bad_ok): (String, String, bool) = lua
+            .load(
+                r#"
+                __engine:tag{"var", name="flag", data="saved_value"}
+                __engine:tag{"var", name="g.keep", data="global_v1"}
+                local blob = __engine:saveToMemory()
+                assert(type(blob) == "string" and #blob > 0)
+
+                __engine:tag{"var", name="flag", data="mutated"}
+                __engine:tag{"var", name="g.keep", data="global_v2"}
+                assert(__engine:loadFromMemory(blob) == true)
+                local bad = __engine:loadFromMemory("not-json")
+                return __engine:var("flag"), __engine:var("g.keep"), bad
+                "#,
+            )
+            .eval()
+            .unwrap();
+
+        assert_eq!(restored_local, "saved_value");
+        assert_eq!(preserved_global, "global_v2");
+        assert!(!bad_ok);
+        assert_eq!(
+            ctx.lock().unwrap().pending_stack_override,
+            Some(vec![("story.iet".into(), 12), ("macro.iet".into(), 3)])
         );
     }
 }

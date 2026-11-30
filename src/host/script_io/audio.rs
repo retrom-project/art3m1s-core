@@ -277,6 +277,19 @@ impl Audio {
         }
         Ok(())
     }
+
+    pub(super) fn reset_for_engine(
+        &mut self,
+        transport: &mut SessionTransport,
+    ) -> Result<(), ProtocolError> {
+        self.stop_for_shutdown(transport)?;
+        self.voice_serial = 0;
+        self.bus_volumes = [None; 3];
+        self.system_gains.clear();
+        self.finish_handlers.clear();
+        self.ready_handlers.clear();
+        Ok(())
+    }
 }
 
 impl ScriptIoSession {

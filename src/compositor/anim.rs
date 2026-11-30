@@ -281,6 +281,8 @@ impl Easing {
 /// （非被删除/替换导致的中断）时触发。
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct TweenHandler {
+    #[serde(default)]
+    pub id: Option<String>,
     pub file: Option<String>,
     pub label: Option<String>,
     pub call: bool,
@@ -560,6 +562,7 @@ pub(crate) fn apply_tween(scene: &mut Scene, clock_ms: u64, request: TweenReques
             || request.delete
         {
             Some(TweenHandler {
+                id: Some(request.id.to_string()),
                 file: request.handler_file.map(str::to_string),
                 label: request.handler_label.map(str::to_string),
                 call: false,

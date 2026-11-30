@@ -1,0 +1,32 @@
+[package]
+name = "art3m1s-artemis-core-rlib"
+version = "0.4.0"
+edition = "2024"
+license = "MPL-2.0"
+publish = false
+
+[lib]
+name = "art3m1s_core"
+path = "../../../../src/lib.rs"
+crate-type = ["rlib"]
+
+[features]
+default = ["host-abi-v2"]
+host-abi-v2 = []
+
+[dependencies]
+asb-interpreter = { path = "../../../../crates/asb-interpreter", default-features = false }
+art3m1s-emote = { path = "../../../../crates/art3m1s-emote", default-features = false }
+art3m1s-log = { path = "../../../../crates/art3m1s-log" }
+art3m1s-render = { path = "../../../../crates/art3m1s-render", features = ["artemis-frame"] }
+ab_glyph = "0.2"
+encoding_rs = "0.8"
+glam = "0.30"
+image = { version = "0.25", default-features = false, features = ["png"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[lints.rust]
+unexpected_cfgs = { level = "allow", check-cfg = [
+    'cfg(feature, values("legacy", "gl-backend", "metal-backend", "vulkan-backend", "ffmpeg", "rfvp-engine", "krkr-engine", "siglus-engine", "katze-model-host"))',
+] }

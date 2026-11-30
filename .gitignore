@@ -9,3 +9,11 @@
 /tools/host-bindings/csharp/bin/
 /tools/host-bindings/csharp/obj/
 /tools/host-smoke/target/
+
+# Retrom candidate build artifacts
+/dist/
+/platform/retrom/node_modules/
+/platform/retrom/build/
+/platform/retrom/wasm/target/
+/platform/retrom/wasm/artemis-core-rlib/target/
+/tools/__pycache__/

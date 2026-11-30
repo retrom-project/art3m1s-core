@@ -83,6 +83,40 @@ impl SceneIo {
         self.queue_global_handler(event, "", &[("type", event)]);
     }
 
+    pub(in crate::host::script_io) fn queue_tween_handler(&mut self, handler: TweenHandler) {
+        let mut filter = handler.extra_params.clone();
+        if let Some(id) = handler.id.as_deref() {
+            filter.entry("id".into()).or_insert_with(|| id.into());
+        }
+        if let Some(h) = handler.handler.as_deref() {
+            filter.insert("handler".into(), h.into());
+        }
+        if let Some(file) = handler.file.as_deref() {
+            filter.insert("file".into(), file.into());
+        }
+        if let Some(label) = handler.label.as_deref() {
+            filter.insert("label".into(), label.into());
+        }
+        if handler.call {
+            filter.insert("call".into(), "1".into());
+        }
+        let tags = handler_tags(
+            handler.handler.as_deref(),
+            handler.file.as_deref(),
+            handler.label.as_deref(),
+            handler.call,
+            &handler.extra_params,
+            &[],
+        );
+        self.pointer.pending.push_back(InputDispatch {
+            name: "lytween".into(),
+            filter,
+            tags,
+            claim: None,
+            fallback: Vec::new(),
+        });
+    }
+
     pub(in crate::host::script_io) fn queue_global_handler(
         &mut self,
         event: &str,

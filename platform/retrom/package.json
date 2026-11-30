@@ -1,0 +1,13 @@
+{
+  "name": "art3m1s-retrom-host",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/pfs-vfs.test.mjs test/arfp-parser.test.mjs test/saves.test.mjs test/video.test.mjs",
+    "test:host": "node --test test/host.test.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "0.25.1"
+  }
+}

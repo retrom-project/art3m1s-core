@@ -52,6 +52,26 @@ fn install_lua51_compat(lua: &Lua) -> mlua::Result<()> {
             end
         end
 
+        if collectgarbage ~= nil then
+            local raw_collectgarbage = collectgarbage
+            collectgarbage = function(opt, arg)
+                if opt == nil
+                    or opt == "collect"
+                    or opt == "step"
+                    or opt == "stop"
+                    or opt == "restart"
+                    or opt == "setpause"
+                    or opt == "setstepmul"
+                then
+                    return 0
+                end
+                if opt == "isrunning" then
+                    return true
+                end
+                return raw_collectgarbage(opt, arg)
+            end
+        end
+
         if gcinfo == nil and collectgarbage ~= nil then
             gcinfo = function()
                 return collectgarbage("count")

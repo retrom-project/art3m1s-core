@@ -79,8 +79,12 @@ struct QueuedWaitCheckpoint {
     stack: Vec<CallFrame>,
     deferred: Vec<(String, HashMap<String, String>)>,
     immediate_count: usize,
-    /// When true, onLoad follow-up may run before this wait is re-emitted.
+    /// When true, onLoad follow-up or queued control-flow tags may run before
+    /// this wait is re-emitted.
     allow_queue: bool,
+    /// When true, a load-restored top-of-stack click wait survives helper jumps
+    /// at the same stack depth until execution returns to its saved frame.
+    preserve_across_jump: bool,
     host_interrupt: Option<HostWaitTiming>,
 }
 
@@ -795,6 +799,13 @@ impl Interpreter {
 
     pub fn clear_host_io(&mut self) {
         self.restore_save_queue();
+        {
+            let mut ctx = self.engine_ctx.lock().unwrap();
+            if ctx.has_sync_layer_preview {
+                ctx.has_sync_layer_preview = false;
+                ctx.callbacks.clear_sync_layer_events();
+            }
+        }
         self.io_task = None;
         self.loading_lua.clear();
         self.loading_lua_key = None;
@@ -1227,8 +1238,13 @@ impl Interpreter {
         // route the next boot; the boot script is responsible for resetting
         // its own Lua tables.
         let mut ctx = self.engine_ctx.lock().unwrap();
+        if ctx.has_sync_layer_preview {
+            ctx.has_sync_layer_preview = false;
+            ctx.callbacks.clear_sync_layer_events();
+        }
         ctx.tag_queue.clear();
         ctx.immediate_tag_count = 0;
+        ctx.sync_call_deferred_stack.clear();
         ctx.event_handlers.clear();
         ctx.event_filter = None;
         ctx.log_filter = None;
@@ -1369,6 +1385,30 @@ impl Interpreter {
             // 处理剧情文本
             if instruction.tag == "__text" {
                 let text = instruction.get("text").unwrap_or("").to_string();
+                // In Artemis, bare scenario text is syntactic sugar for
+                // `[print data="..."]` and must pass through `tagFilters.print`
+                // when registered (e.g. multi-language `[lang]` filtering).
+                let mut print_params = HashMap::new();
+                print_params.insert("data".to_string(), text.clone());
+                print_params.insert(
+                    crate::lua_engine::LITERAL_TAG_PARAMS_KEY.to_string(),
+                    "1".to_string(),
+                );
+                let print_instruction = Instruction {
+                    tag: "print".to_string(),
+                    params: print_params,
+                    line: instruction.line,
+                };
+                match self.dispatch_lua_tag_filter_inner(&print_instruction, false)? {
+                    LuaTagFilterDecision::Pending => {
+                        return Ok(ExecutionResult::HostIoPending);
+                    }
+                    LuaTagFilterDecision::Consume => {
+                        self.current_line += 1;
+                        continue;
+                    }
+                    LuaTagFilterDecision::Missing | LuaTagFilterDecision::PassThrough => {}
+                }
                 let result = self.emit_event(Event::ScenarioText {
                     content: text.clone(),
                     inline: false,
@@ -1708,6 +1748,10 @@ impl Interpreter {
                 }
                 let queued = {
                     let mut ctx = self.engine_ctx.lock().unwrap();
+                    if ctx.has_sync_layer_preview {
+                        ctx.has_sync_layer_preview = false;
+                        ctx.callbacks.clear_sync_layer_events();
+                    }
                     if ctx.tag_queue.is_empty() {
                         None
                     } else {
@@ -1751,10 +1795,24 @@ impl Interpreter {
                 }
             }
 
-            if self.parked_save_queue.is_some()
-                && !matches!(result, TagResult::Continue | TagResult::HostIoPending)
-            {
-                return Err(self.invalid_save_hook("onSave tag requires scenario dispatch"));
+            if self.parked_save_queue.is_some() {
+                match result {
+                    TagResult::Continue => continue,
+                    TagResult::HostIoPending => {
+                        if let Some(filter) = &mut self.io_filter {
+                            filter.origin = FilterOrigin::Queued;
+                        }
+                        return Ok(Some(ExecutionResult::HostIoPending));
+                    }
+                    TagResult::Emit(event) => {
+                        return Ok(Some(ExecutionResult::Wait(event)));
+                    }
+                    _ => {
+                        return Err(
+                            self.invalid_save_hook("onSave tag requires scenario dispatch"),
+                        );
+                    }
+                }
             }
             match result {
                 TagResult::HostIoPending => {
@@ -1818,6 +1876,11 @@ impl Interpreter {
                     return_script,
                 } => {
                     self.last_flush_saw_call = true;
+                    // Entering a callee from an interrupted host wait ends the
+                    // one-shot helper-return grant on that wait; if the callee
+                    // later returns and jumps away to exit the stopped frame,
+                    // that jump must not be trapped back into the old wait.
+                    self.disarm_host_helper_return_at_current_position();
                     // 排队 call 与内联 call 的返回语义不同：
                     // 内联 call 时 `self.current_line` 指向 call 指令本身，handler
                     // 用 `current_line + 1` 让 return 落到下一条指令是对的。
@@ -1846,10 +1909,37 @@ impl Interpreter {
                     // caller's continuation), while tags already waiting in
                     // the queue belong to that continuation and are deferred
                     // until the call returns.
+                    //
+                    // For synchronous `e:tag({"call", ...})` calls, the caller's
+                    // deferred suffix was already snapshotted inside Lua when
+                    // `e:tag` ran:
+                    // - If still present in `sync_call_deferred_stack` (unmatched
+                    //   by an in-Lua `e:tag({"return"})`), transfer that snapshot
+                    //   into the barrier and leave the callee's own `e:enqueueTag`
+                    //   items in `tag_queue`.
+                    // - If absent (already matched and restored by an in-Lua
+                    //   `e:tag({"return"})`), push an empty barrier so we never
+                    //   steal tags belonging to the caller after return.
+                    let sync_call_id = instruction
+                        .params
+                        .get(crate::lua_engine::SYNC_CALL_ID_KEY)
+                        .and_then(|value| value.parse::<u64>().ok());
                     let deferred = {
                         let mut ctx = self.engine_ctx.lock().unwrap();
-                        let split_at = ctx.immediate_tag_count.min(ctx.tag_queue.len());
-                        ctx.tag_queue.split_off(split_at)
+                        if let Some(call_id) = sync_call_id {
+                            if let Some(pos) = ctx
+                                .sync_call_deferred_stack
+                                .iter()
+                                .position(|(id, _)| *id == call_id)
+                            {
+                                ctx.sync_call_deferred_stack.remove(pos).1
+                            } else {
+                                Vec::new()
+                            }
+                        } else {
+                            let split_at = ctx.immediate_tag_count.min(ctx.tag_queue.len());
+                            ctx.tag_queue.split_off(split_at)
+                        }
                     };
                     self.queued_call_barriers.push(QueuedCallBarrier {
                         stack_depth: self.call_stack.len(),
@@ -1868,11 +1958,11 @@ impl Interpreter {
                             .ok_or_else(|| Error::LabelNotFound(label.clone()))?;
                         self.current_line = line;
                     }
-                    // `e:tag(call)` 的后续 e:tag 命令是这个新帧的
-                    // reservedCommands，必须先在该帧内抽干；典型写法是
-                    // call dummy ... return，用来给一组同步命令建立临时帧。
-                    // 只有没有同步保留命令时，才进入被调用脚本正文。
-                    if self.engine_ctx.lock().unwrap().immediate_tag_count > 0 {
+                    // `e:tag(call)` 之后的同步 `e:tag` 与被调帧自身的
+                    // `e:enqueueTag`（reservedCommands）必须先于被调脚本正文执行；
+                    // 延迟 `e:enqueueTag(call)` 的调用方后续标签已移入 barrier，
+                    // 因此仅当队列为空时才直接进入被调脚本正文。
+                    if !self.engine_ctx.lock().unwrap().tag_queue.is_empty() {
                         continue;
                     }
                     return Ok(None);
@@ -1883,6 +1973,10 @@ impl Interpreter {
                         self.current_script = Some(frame.script);
                         self.current_line = frame.return_line;
                     }
+                    // Explicitly unwinding into a previously parked wait means
+                    // control is leaving a callee rather than starting a direct
+                    // helper jump from that wait.
+                    self.disarm_host_helper_return_at_current_position();
                     continue;
                 }
                 // Dynamic 已在上面展开一层；理论上不会再出现，安全忽略。
@@ -2024,6 +2118,11 @@ impl Interpreter {
                     })
         });
         self.active_queued_wait = None;
+        self.engine_ctx
+            .lock()
+            .unwrap()
+            .sync_call_deferred_stack
+            .clear();
         self.call_stack = rest
             .iter()
             .map(|(file, index)| CallFrame {
@@ -2596,6 +2695,14 @@ impl Interpreter {
         &mut self,
         instruction: &Instruction,
     ) -> Result<LuaTagFilterDecision> {
+        self.dispatch_lua_tag_filter_inner(instruction, true)
+    }
+
+    fn dispatch_lua_tag_filter_inner(
+        &mut self,
+        instruction: &Instruction,
+        resolve_params: bool,
+    ) -> Result<LuaTagFilterDecision> {
         if let Some(filter) = &self.io_filter {
             if filter.instruction.tag != instruction.tag
                 || filter.instruction.params != instruction.params
@@ -2642,11 +2749,21 @@ impl Interpreter {
 
         // 构造 param 表
         let param_table = self.lua.create_table()?;
-        {
+        if resolve_params {
             let variables = self.variables.lock().unwrap();
             let evaluator = ExpressionEvaluator::new(&variables);
             for (k, v) in params {
+                if k.starts_with("__art3m1s_") {
+                    continue;
+                }
                 param_table.set(k.as_str(), evaluator.resolve_param_str(v)?)?;
+            }
+        } else {
+            for (k, v) in params {
+                if k.starts_with("__art3m1s_") {
+                    continue;
+                }
+                param_table.set(k.as_str(), v.as_str())?;
             }
         }
 
@@ -2778,6 +2895,18 @@ impl Interpreter {
 
     /// Apply the save hook's own state updates before snapshotting variables.
     pub fn finish_host_save_hook(&mut self) -> Result<crate::io_continuation::IoProgress> {
+        self.finish_host_save_hook_with(|_| false)
+    }
+
+    /// Apply the save hook's own state updates while allowing the Host to
+    /// consume non-blocking control/diagnostic events emitted by `onSave`.
+    pub fn finish_host_save_hook_with<F>(
+        &mut self,
+        mut handle_event: F,
+    ) -> Result<crate::io_continuation::IoProgress>
+    where
+        F: FnMut(Event) -> bool,
+    {
         use crate::io_continuation::IoProgress;
         if self.parked_save_queue.is_none() {
             return Err(self.invalid_save_hook("no Host save hook is active"));
@@ -2787,9 +2916,19 @@ impl Interpreter {
                 if self.pending_host_io().is_some() || self.drive_loading_lua()? {
                     return Ok(Some(ExecutionResult::HostIoPending));
                 }
-                let result = self.flush_tag_queue()?;
-                if result.is_some() || self.loading_lua.is_empty() {
-                    return Ok(result);
+                match self.flush_tag_queue()? {
+                    None => {
+                        if self.loading_lua.is_empty() {
+                            return Ok(None);
+                        }
+                    }
+                    Some(ExecutionResult::Wait(event)) => {
+                        if handle_event(event) {
+                            continue;
+                        }
+                        return Ok(Some(ExecutionResult::Completed));
+                    }
+                    Some(other) => return Ok(Some(other)),
                 }
             }
         })();
@@ -2801,7 +2940,7 @@ impl Interpreter {
             }
             Ok(Some(_)) => {
                 self.abort_host_save_hook();
-                Err(self.invalid_save_hook("onSave interrupted the scenario"))
+                Err(self.invalid_save_hook("onSave tag requires scenario dispatch"))
             }
             Err(error) => {
                 self.abort_host_save_hook();
@@ -3079,22 +3218,34 @@ impl Interpreter {
             deferred,
             immediate_count,
             allow_queue: false,
+            preserve_across_jump: false,
             host_interrupt: None,
         });
         self.active_queued_wait = Some(self.queued_wait_checkpoints.len() - 1);
     }
 
+    fn disarm_host_helper_return_at_current_position(&mut self) {
+        if let Some(checkpoint) = self.queued_wait_checkpoints.last_mut()
+            && self.current_script.as_deref() == Some(checkpoint.script.as_str())
+            && self.current_line == checkpoint.line
+            && same_call_stack(&self.call_stack, &checkpoint.stack)
+            && let Some(host) = checkpoint.host_interrupt.as_mut()
+        {
+            host.allow_helper_return = false;
+        }
+    }
+
     fn preserve_host_wait_for_queued_jump(&mut self) -> Result<()> {
         // An inline Host handler can jump to a helper that ends in [return].
-        // Give that helper a return frame at the interrupted wait.
-        if self.queued_wait_checkpoints.last().is_some_and(|checkpoint| {
-            checkpoint
-                .host_interrupt
-                .is_some_and(|host| host.allow_helper_return)
-                && self.current_script.as_deref() == Some(checkpoint.script.as_str())
-                && self.current_line == checkpoint.line
-                && same_call_stack(&self.call_stack, &checkpoint.stack)
-        }) {
+        // Give that helper a one-shot return frame at the interrupted wait.
+        if let Some(checkpoint) = self.queued_wait_checkpoints.last_mut()
+            && self.current_script.as_deref() == Some(checkpoint.script.as_str())
+            && self.current_line == checkpoint.line
+            && same_call_stack(&self.call_stack, &checkpoint.stack)
+            && let Some(host) = checkpoint.host_interrupt.as_mut()
+            && host.allow_helper_return
+        {
+            host.allow_helper_return = false;
             self.push_inline_event_frame()?;
         }
         Ok(())
@@ -3108,7 +3259,7 @@ impl Interpreter {
             // checkpoint until the helper returns to the saved PC; ordinary
             // queued waits still follow the stack-depth pruning rule.
             .retain(|checkpoint| {
-                (checkpoint.allow_queue && checkpoint.host_interrupt.is_none())
+                (checkpoint.preserve_across_jump && checkpoint.host_interrupt.is_none())
                     || checkpoint.stack.len() < depth
             });
         self.active_queued_wait = None;
@@ -3249,6 +3400,7 @@ impl Interpreter {
             let mut ctx = self.engine_ctx.lock().unwrap();
             ctx.tag_queue.clear();
             ctx.immediate_tag_count = 0;
+            ctx.sync_call_deferred_stack.clear();
             ctx.pending_stack_override = None;
             ctx.wait_reason_info = None;
         }
@@ -3432,6 +3584,7 @@ impl Interpreter {
         {
             let index = self.queued_wait_checkpoints.len() - 1;
             self.queued_wait_checkpoints[index].allow_queue = true;
+            self.queued_wait_checkpoints[index].preserve_across_jump = true;
             self.active_queued_wait = Some(index);
             self.mark_queued_input_wait();
             return;
@@ -3446,10 +3599,46 @@ impl Interpreter {
             deferred: Vec::new(),
             immediate_count: 0,
             allow_queue: true,
+            preserve_across_jump: true,
             host_interrupt: None,
         });
         self.active_queued_wait = Some(self.queued_wait_checkpoints.len() - 1);
         self.mark_queued_input_wait();
+    }
+
+    /// Restore an ancestor click/key wait that was suspended by a nested menu
+    /// call when `[save]` ran. When the restored menu script later executes
+    /// `[return]` back to `(script, line, stack)` with an empty tag queue, the
+    /// interpreter pauses at that saved wait instead of immediately advancing
+    /// to the next line. If Lua instead unwinds the stack and queues a follow-up
+    /// `[jump]` (e.g. `ResetStack()` -> `quickjump`), `allow_queue` lets the
+    /// queued jump run and `preserve_across_jump: false` prunes the old wait.
+    pub fn restore_parked_input_wait(
+        &mut self,
+        script: String,
+        line: usize,
+        stack: Vec<CallFrame>,
+    ) {
+        if self.queued_wait_checkpoints.iter().any(|checkpoint| {
+            checkpoint.script == script
+                && checkpoint.line == line
+                && same_call_stack(&checkpoint.stack, &stack)
+        }) {
+            return;
+        }
+        self.queued_wait_checkpoints.push(QueuedWaitCheckpoint {
+            event: Event::Wait {
+                reason: WaitReason::Generic,
+            },
+            script,
+            line,
+            stack,
+            deferred: Vec::new(),
+            immediate_count: 0,
+            allow_queue: true,
+            preserve_across_jump: false,
+            host_interrupt: None,
+        });
     }
 
     /// Push the synthetic return frame used by a host-dispatched inline event.
@@ -3776,6 +3965,47 @@ mod tests {
         assert!(it.get_variable("after_wait").is_none());
         assert!(it.call_stack().is_empty());
         assert_eq!(it.current_host_wait_start(), Some((4, 10)));
+    }
+
+    #[test]
+    fn hosted_callee_return_and_jump_exits_interrupted_stop_wait() {
+        let mut it = Interpreter::try_new_hosted(InterpreterConfig::default()).unwrap();
+        it.load_script(
+            "ui",
+            "*outer\n[call label=dialog]\n[var name=dialog_exit_ran data=1]\n[return]\n*dialog\n[stop]\n[return]\n*close_anim\n[calllua function=dialog_return]\n[return]\n*do_return\n[return]\n",
+        )
+        .unwrap();
+        it.lua()
+            .load(
+                r#"
+                function yesno_click()
+                    __engine:tag{'call', file='ui', label='close_anim'}
+                end
+                function dialog_return()
+                    __engine:tag{'return'}
+                    __engine:tag{'jump', file='ui', label='do_return'}
+                end
+                "#,
+            )
+            .exec()
+            .unwrap();
+        it.set_callback(|event| match event {
+            Event::Wait { .. } => CallbackResult::Pause,
+            _ => CallbackResult::Continue,
+        });
+        it.start("ui", "outer").unwrap();
+        let ExecutionResult::Wait(stop) = it.step().unwrap() else {
+            panic!("expected dialog stop");
+        };
+        it.park_wait_for_host_dispatch(&stop, Some((4, 10)), true)
+            .unwrap();
+        it.append_queued_tags(vec![(
+            "calllua".into(),
+            HashMap::from([("function".into(), "yesno_click".into())]),
+        )]);
+        assert!(matches!(it.step().unwrap(), ExecutionResult::Completed));
+        assert_eq!(it.get_variable("dialog_exit_ran"), Some(Value::Int(1)));
+        assert!(it.call_stack().is_empty());
     }
 
     #[test]
@@ -4788,6 +5018,201 @@ mod tests {
     }
 
     #[test]
+    fn sync_tag_call_updates_script_stack_scopes_locals_and_return_discards_frame_enqueued_tags() {
+        // Matches real Artemis CScriptContext semantics exercised by KARAKARA 3's
+        // `tagFilters.btn_on`:
+        // 1. `e:tag({"call", file=...})` synchronously pushes the callee onto
+        //    `e:getScriptStack()` and opens a local variable scope (`writelocal=1`).
+        // 2. `e:enqueueTag(...)` targets the callee frame's `reservedCommands`.
+        // 3. `e:tag({"return"})` discards un-executed callee `e:enqueueTag` tags,
+        //    pops the local scope, and restores the caller's stack and deferred queue.
+        let mut interpreter = Interpreter::new(InterpreterConfig::default());
+        interpreter
+            .lua()
+            .load(
+                r#"
+                local filters = {}
+                function filters.btn_on(e, t)
+                    e:tag{"call", file="system/button.iet"}
+                    e:tag{"var", name="t.l.probe", data="callee", writelocal=1}
+                    local stack = e:getScriptStack()
+                    captured_caller_file = stack[#stack - 1].file
+                    captured_top_file = stack[#stack].file
+                    captured_local_inside = e:var("t.l.probe")
+                    e:enqueueTag{"dialog", title="err", message="must be discarded on return"}
+                    e:tag{"var", name="after_call_ok", data="1"}
+                    e:tag{"return"}
+                    captured_after_return_top = e:getScriptStack()[#e:getScriptStack()].file
+                    captured_local_outside = e:var("t.l.probe")
+                    return 1
+                end
+                __engine:setTagFilter(filters)
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let dialogs = Arc::new(Mutex::new(Vec::<String>::new()));
+        let dialogs_ref = Arc::clone(&dialogs);
+        interpreter.set_callback(move |event| match event {
+            Event::ShowDialog { message, .. } => {
+                dialogs_ref.lock().unwrap().push(message);
+                CallbackResult::Continue
+            }
+            Event::Wait { .. } => CallbackResult::Pause,
+            _ => CallbackResult::Continue,
+        });
+        interpreter
+            .load_script(
+                "system/first.iet",
+                "*main\n[call file=\"system/config.iet\" label=\"lang\"]\n[stop]\n",
+            )
+            .unwrap();
+        interpreter
+            .load_script(
+                "system/config.iet",
+                "*lang\n[var name=t.l.probe data=caller]\n[btn_on id=\"200.10.1\"]\n[return]\n",
+            )
+            .unwrap();
+        interpreter
+            .load_script("system/button.iet", "*entry\n[return]\n")
+            .unwrap();
+        interpreter.start("system/first.iet", "main").unwrap();
+
+        assert!(matches!(
+            interpreter.run().unwrap(),
+            ExecutionResult::Wait(Event::Wait {
+                reason: WaitReason::Stop { .. }
+            })
+        ));
+        let globals = interpreter.lua().globals();
+        assert_eq!(
+            globals.get::<String>("captured_caller_file").unwrap(),
+            "system/config.iet"
+        );
+        assert_eq!(
+            globals.get::<String>("captured_top_file").unwrap(),
+            "system/button.iet"
+        );
+        assert_eq!(
+            globals.get::<String>("captured_local_inside").unwrap(),
+            "callee"
+        );
+        assert_eq!(
+            globals.get::<String>("captured_after_return_top").unwrap(),
+            "system/config.iet"
+        );
+        assert_eq!(
+            globals.get::<String>("captured_local_outside").unwrap(),
+            "caller"
+        );
+        assert_eq!(
+            interpreter.get_variable("after_call_ok"),
+            Some(Value::Int(1))
+        );
+        assert!(
+            dialogs.lock().unwrap().is_empty(),
+            "e:enqueueTag queued inside an e:tag(call) frame must be discarded on e:tag(return)"
+        );
+    }
+
+    #[test]
+    fn unmatched_sync_tag_call_keeps_callee_enqueued_tags_in_callee_and_defers_caller_tags() {
+        let mut interpreter = Interpreter::new(InterpreterConfig::default());
+        interpreter
+            .lua()
+            .load(
+                r#"
+                order = ""
+                function record(e, p)
+                    order = order .. (p.step or "") .. ","
+                end
+                function invoke_sub(e)
+                    e:enqueueTag{"calllua", ["function"]="record", step="caller_after"}
+                    e:tag{"call", file="sub", label="entry"}
+                    e:enqueueTag{"calllua", ["function"]="record", step="callee_reserved"}
+                end
+                "#,
+            )
+            .exec()
+            .unwrap();
+        interpreter.set_callback(|event| match event {
+            Event::Wait { .. } => CallbackResult::Pause,
+            _ => CallbackResult::Continue,
+        });
+        interpreter
+            .load_script("main", "*main\n[calllua function=invoke_sub]\n[stop]\n")
+            .unwrap();
+        interpreter
+            .load_script(
+                "sub",
+                "*entry\n[calllua function=record step=callee_body]\n[return]\n",
+            )
+            .unwrap();
+        interpreter.start("main", "main").unwrap();
+
+        assert!(matches!(
+            interpreter.run().unwrap(),
+            ExecutionResult::Wait(Event::Wait {
+                reason: WaitReason::Stop { .. }
+            })
+        ));
+        assert_eq!(
+            interpreter.lua().globals().get::<String>("order").unwrap(),
+            "callee_reserved,callee_body,caller_after,"
+        );
+    }
+
+    #[test]
+    fn sync_tag_return_without_in_lua_call_pops_script_stack_and_discards_frame_deferred_tags() {
+        let mut interpreter = Interpreter::new(InterpreterConfig::default());
+        interpreter
+            .lua()
+            .load(
+                r#"
+                function abort_sub(e)
+                    e:enqueueTag{"var", name="dead_tag", data="1"}
+                    e:tag{"return"}
+                    stack_after_return = e:getScriptStack()[#e:getScriptStack()].file
+                    e:enqueueTag{"var", name="caller_tag", data="1"}
+                end
+                "#,
+            )
+            .exec()
+            .unwrap();
+        interpreter.set_callback(|event| match event {
+            Event::Wait { .. } => CallbackResult::Pause,
+            _ => CallbackResult::Continue,
+        });
+        interpreter
+            .load_script(
+                "main",
+                "*main\n[call file=sub label=entry]\n[stop]\n",
+            )
+            .unwrap();
+        interpreter
+            .load_script("sub", "*entry\n[calllua function=abort_sub]\n[return]\n")
+            .unwrap();
+        interpreter.start("main", "main").unwrap();
+
+        assert!(matches!(
+            interpreter.run().unwrap(),
+            ExecutionResult::Wait(Event::Wait {
+                reason: WaitReason::Stop { .. }
+            })
+        ));
+        assert_eq!(
+            interpreter
+                .lua()
+                .globals()
+                .get::<String>("stack_after_return")
+                .unwrap(),
+            "main"
+        );
+        assert_eq!(interpreter.get_variable("dead_tag"), None);
+        assert_eq!(interpreter.get_variable("caller_tag"), Some(Value::Int(1)));
+    }
+
+    #[test]
     fn tag_filter_nonzero_consumes_builtin_tag() {
         let mut interpreter = filtered_interpreter(
             r#"
@@ -4826,6 +5251,58 @@ mod tests {
                 }
             }) if reason == "exskip"
         ));
+    }
+
+    #[test]
+    fn scenario_text_runs_through_print_tag_filter_and_skips_empty_filtered_print() {
+        let mut interpreter = filtered_interpreter(
+            r#"
+                local filter = {}
+                function filter.lang(e, p)
+                    e:tag{"var", name="printlang.target", data=p["0"]}
+                    return 1
+                end
+                filter["/lang"] = function(e)
+                    e:tag{"var", name="printlang.target", data="0"}
+                    return 1
+                end
+                function filter.print(e, p)
+                    local lang = e:var("g.language")
+                    local target = e:var("printlang.target")
+                    if target ~= "0" then
+                        p[target] = p.data
+                        if p[lang] == nil then
+                            p.data = nil
+                        else
+                            p.data = p[lang]
+                        end
+                    end
+                    p[1] = "print"
+                    e:tag(p)
+                    return 1
+                end
+                __engine:setTagFilter(filter)
+            "#,
+            "*main\n[var name=\"g.language\" data=\"cn\"]\n[lang ja]「日本語」[/lang]\n[lang en]\"English line\"[/lang]\n[lang cn]「中文台词」[/lang]\n[lang cn]$500 'literal'[/lang]\n",
+        );
+
+        let emitted = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured = std::sync::Arc::clone(&emitted);
+        interpreter.set_callback(move |event| {
+            if let Event::ScenarioText { content, .. } = event {
+                captured.lock().unwrap().push(content);
+            }
+            CallbackResult::Continue
+        });
+
+        assert!(matches!(
+            interpreter.run().unwrap(),
+            ExecutionResult::Completed
+        ));
+        assert_eq!(
+            *emitted.lock().unwrap(),
+            vec!["「中文台词」".to_string(), "$500 'literal'".to_string()]
+        );
     }
 
     #[test]
@@ -5602,6 +6079,58 @@ mod tests {
         assert_eq!(parts.get::<String>(1).unwrap(), "alpha");
         assert_eq!(parts.get::<String>(2).unwrap(), "beta");
         assert_eq!(parts.get::<String>(3).unwrap(), "gamma");
+    }
+
+    #[test]
+    fn parked_input_wait_allows_reset_stack_trans_jump_and_prunes_old_wait() {
+        let mut it = Interpreter::new(InterpreterConfig::default());
+        it.set_callback(|ev| match ev {
+            Event::Wait { .. } => CallbackResult::Pause,
+            _ => CallbackResult::Continue,
+        });
+        it.load_script(
+            "system/script.asb",
+            "*click2\n[wt]\n[calllua function=should_not_run]\n*main_blj\n[calllua function=reached_blj]\n[stop]\n[lua]\nfunction should_not_run() ran_after_wait = true end\nfunction reached_blj() blj = true end\nfunction unwind_and_jump(e)\n  e:tag{'return'}\n  e:tag{'wait', time='10'}\n  e:tag{'jump', file='system/script.asb', label='main_blj'}\nend\n[/lua]\n",
+        )
+        .unwrap();
+        it.load_script("system/save.asb", "*top\n[calllua function=unwind_and_jump]\n[stop]\n")
+            .unwrap();
+        // Simulate load restoring system/save.asb called from system/script.asb line 2,
+        // with a parked wait at (system/script.asb, line 2, stack=[]).
+        it.restore_position(
+            "system/save.asb",
+            0,
+            vec![super::CallFrame {
+                script: "system/script.asb".into(),
+                return_line: 2,
+            }],
+        )
+        .unwrap();
+        it.restore_parked_input_wait("system/script.asb".into(), 2, Vec::new());
+
+        // Step 1: unwind_and_jump returns to (system/script.asb, 2, []), then emits timed wait.
+        let first = it.step().unwrap();
+        assert!(matches!(
+            first,
+            ExecutionResult::Wait(Event::Wait {
+                reason: WaitReason::Timed { .. }
+            })
+        ));
+
+        // Step 2: after Transition completes, the queued `jump main_blj` MUST flush immediately
+        // instead of stalling on the parked wait at line 2, and MUST prune the parked wait.
+        it.advance_line();
+        let second = it.step().unwrap();
+        assert!(matches!(
+            second,
+            ExecutionResult::Wait(Event::Wait {
+                reason: WaitReason::Stop { .. }
+            })
+        ));
+        let globals = it.lua().globals();
+        assert!(globals.get::<bool>("blj").unwrap_or(false));
+        assert!(!globals.get::<bool>("ran_after_wait").unwrap_or(false));
+        assert!(it.queued_wait_checkpoints.is_empty());
     }
 
     struct TestCallbacks {

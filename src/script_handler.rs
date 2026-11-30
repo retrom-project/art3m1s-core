@@ -20,8 +20,8 @@ pub(crate) fn event_dispatch_layers(
             break;
         }
     }
-    // Penetration determines the chain top-down; handlers run bottom-up.
-    layers.reverse();
+    // Dispatch top-down so foreground handlers enter eventFilter and claim
+    // single-click-per-frame guards before penetrated lower layers.
     layers
 }
 

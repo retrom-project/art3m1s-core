@@ -475,19 +475,21 @@ impl<'a> Parser<'a> {
 
     /// 解析 + - 运算
     fn parse_addition(&mut self) -> Result<Value> {
-        let mut left = self.parse_multiplication()?;
+        let (mut left, mut left_is_str_lit) = self.parse_multiplication_with_lit()?;
 
         loop {
             match self.peek() {
                 Some(Token::Plus) => {
                     self.next();
-                    let right = self.parse_multiplication()?;
-                    left = self.add_values(&left, &right)?;
+                    let (right, right_is_str_lit) = self.parse_multiplication_with_lit()?;
+                    left = self.add_values(&left, left_is_str_lit, &right, right_is_str_lit)?;
+                    left_is_str_lit = false;
                 }
                 Some(Token::Minus) => {
                     self.next();
                     let right = self.parse_multiplication()?;
                     left = self.sub_values(&left, &right)?;
+                    left_is_str_lit = false;
                 }
                 _ => break,
             }
@@ -498,6 +500,11 @@ impl<'a> Parser<'a> {
 
     /// 解析 * / % 运算
     fn parse_multiplication(&mut self) -> Result<Value> {
+        Ok(self.parse_multiplication_with_lit()?.0)
+    }
+
+    fn parse_multiplication_with_lit(&mut self) -> Result<(Value, bool)> {
+        let mut is_str_lit = matches!(self.peek(), Some(Token::String(_)));
         let mut left = self.parse_primary()?;
 
         loop {
@@ -506,22 +513,25 @@ impl<'a> Parser<'a> {
                     self.next();
                     let right = self.parse_primary()?;
                     left = self.mul_values(&left, &right)?;
+                    is_str_lit = false;
                 }
                 Some(Token::Slash) => {
                     self.next();
                     let right = self.parse_primary()?;
                     left = self.div_values(&left, &right)?;
+                    is_str_lit = false;
                 }
                 Some(Token::Percent) => {
                     self.next();
                     let right = self.parse_primary()?;
                     left = self.mod_values(&left, &right)?;
+                    is_str_lit = false;
                 }
                 _ => break,
             }
         }
 
-        Ok(left)
+        Ok((left, is_str_lit))
     }
 
     /// 解析基本表达式
@@ -587,6 +597,17 @@ impl<'a> Parser<'a> {
                 match value {
                     Value::Int(n) => Ok(Value::Int(-n)),
                     Value::Float(n) => Ok(Value::Float(-n)),
+                    Value::String(ref s) => {
+                        if let Ok(n) = s.parse::<i64>() {
+                            Ok(Value::Int(-n))
+                        } else if let Ok(n) = s.parse::<f64>()
+                            && n.is_finite()
+                        {
+                            Ok(Value::Float(-n))
+                        } else {
+                            Err(Error::ExpressionError("一元负号只能用于数值".to_string()))
+                        }
+                    }
                     _ => Err(Error::ExpressionError("一元负号只能用于数值".to_string())),
                 }
             }
@@ -614,8 +635,35 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// 加法（支持字符串连接）
-    fn add_values(&self, left: &Value, right: &Value) -> Result<Value> {
+    /// 加法（支持字符串连接；变量/数值两侧均能解析为数值时按 Artemis 语义做数值加法，
+    /// 显式字符串字面量或任一侧为非数值字符串时做字符串拼接）
+    fn add_values(
+        &self,
+        left: &Value,
+        left_is_str_lit: bool,
+        right: &Value,
+        right_is_str_lit: bool,
+    ) -> Result<Value> {
+        let exact_int = |value: &Value| -> Option<i64> {
+            match value {
+                Value::Int(n) => Some(*n),
+                Value::Bool(b) => Some(i64::from(*b)),
+                Value::Null => Some(0),
+                Value::String(s) => s.parse::<i64>().ok(),
+                Value::Float(_) => None,
+            }
+        };
+        if !left_is_str_lit && !right_is_str_lit {
+            if let (Some(l), Some(r)) = (exact_int(left), exact_int(right)) {
+                return Ok(Value::Int(l + r));
+            }
+            if let (Some(l), Some(r)) = (left.as_float(), right.as_float())
+                && l.is_finite()
+                && r.is_finite()
+            {
+                return Ok(Value::Float(l + r));
+            }
+        }
         match (left, right) {
             (Value::String(l), _) => Ok(Value::String(format!("{}{}", l, right))),
             (_, Value::String(r)) => Ok(Value::String(format!("{}{}", left, r))),
@@ -785,6 +833,39 @@ mod tests {
         assert_eq!(
             eval("1 + 'test'").unwrap(),
             Value::String("1test".to_string())
+        );
+        assert_eq!(eval("'0' + 5").unwrap(), Value::String("05".to_string()));
+    }
+
+    #[test]
+    fn test_numeric_string_variable_addition() {
+        let mut vars = VariableStore::new();
+        vars.set("margin_x", Value::String("6".into()));
+        vars.set("slot_w", Value::Int(227));
+        vars.set("slot_left", Value::String("72".into()));
+        vars.set("num_off", Value::String("213".into()));
+        vars.set("frac", Value::String("1.5".into()));
+        vars.set("prefix", Value::String("save_".into()));
+
+        assert_eq!(
+            eval_with_vars("margin_x + slot_w", &vars).unwrap(),
+            Value::Int(233)
+        );
+        assert_eq!(
+            eval_with_vars("slot_left + num_off", &vars).unwrap(),
+            Value::Int(285)
+        );
+        assert_eq!(
+            eval_with_vars("frac + 2", &vars).unwrap(),
+            Value::Float(3.5)
+        );
+        assert_eq!(
+            eval_with_vars("-margin_x", &vars).unwrap(),
+            Value::Int(-6)
+        );
+        assert_eq!(
+            eval_with_vars("prefix + margin_x", &vars).unwrap(),
+            Value::String("save_6".into())
         );
     }
 

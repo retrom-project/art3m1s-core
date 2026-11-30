@@ -1384,11 +1384,45 @@ mod tests {
         let mut transparent_provider = AlphaProvider { alpha: 0 };
         assert_eq!(c.hit_test(50.0, 50.0, &mut transparent_provider), None);
 
+        let mut below_threshold_provider = AlphaProvider { alpha: 127 };
+        assert_eq!(
+            c.hit_test(50.0, 50.0, &mut below_threshold_provider),
+            None,
+            "alpha below clickablethreshold must not hit"
+        );
+
         let mut threshold_provider = AlphaProvider { alpha: 128 };
         assert_eq!(
             c.hit_test(50.0, 50.0, &mut threshold_provider),
+            Some("dock".into()),
+            "alpha equal to clickablethreshold must hit"
+        );
+
+        // clickablethreshold="255" (used on populated save slots): only alpha=255 hits.
+        c.apply_event(&Event::Layer(LayerEvent::SetProperties {
+            id: "dock".into(),
+            properties: HashMap::from([("clickablethreshold".into(), "255".into())]),
+        }));
+        assert_eq!(
+            c.hit_test(50.0, 50.0, &mut AlphaProvider { alpha: 254 }),
             None,
-            "alpha equal to clickablethreshold must not hit"
+            "alpha=254 must not hit clickablethreshold=255"
+        );
+        assert_eq!(
+            c.hit_test(50.0, 50.0, &mut AlphaProvider { alpha: 255 }),
+            Some("dock".into()),
+            "alpha=255 must hit clickablethreshold=255"
+        );
+
+        // clickablethreshold="0" (used on empty save slots): full rect including alpha=0 hits.
+        c.apply_event(&Event::Layer(LayerEvent::SetProperties {
+            id: "dock".into(),
+            properties: HashMap::from([("clickablethreshold".into(), "0".into())]),
+        }));
+        assert_eq!(
+            c.hit_test(50.0, 50.0, &mut AlphaProvider { alpha: 0 }),
+            Some("dock".into()),
+            "alpha=0 must hit clickablethreshold=0"
         );
     }
 

@@ -51,7 +51,6 @@ impl ScriptIoSession {
             pending_shader: None,
             clock_origin_ns: None,
             clock_base_ms: 0,
-            tween_handlers: Vec::new(),
             pointer: Default::default(),
         });
         self.interpreter.set_engine_callbacks(Box::new(scene));
@@ -108,9 +107,10 @@ impl ScriptIoSession {
             && matches!(self.scenario_event, None | Some(Event::Wait { .. }))
             && (!self.audio.ready_handlers.is_empty()
                 || !self.video.ready_handlers.is_empty()
-                || self.scene.as_ref().is_some_and(|scene| {
-                    !scene.tween_handlers.is_empty() || !scene.pointer.tags.is_empty()
-                }))
+                || self
+                    .scene
+                    .as_ref()
+                    .is_some_and(|scene| !scene.pointer.tags.is_empty()))
     }
 
     pub(super) fn dispatch_scene_handlers(&mut self) -> Result<(), ScriptIoError> {
@@ -121,16 +121,6 @@ impl ScriptIoSession {
         tags.append(&mut self.video.ready_handlers);
         if let Some(scene) = self.scene.as_mut() {
             tags.append(&mut scene.pointer.tags);
-            tags.extend(scene.tween_handlers.drain(..).flat_map(|h| {
-                crate::script_handler::handler_tags(
-                    h.handler.as_deref(),
-                    h.file.as_deref(),
-                    h.label.as_deref(),
-                    h.call,
-                    &h.extra_params,
-                    &[],
-                )
-            }));
         }
         if !tags.is_empty() {
             if let Some(event) = self.scenario_event.take() {
@@ -190,6 +180,24 @@ struct SceneProjection {
     shader_caps: u64,
     dirty: bool,
     group_sync_layers: Vec<String>,
+    pending_sync_layer_events: Vec<Event>,
+    script_status: u8,
+    script_status_override: Option<u8>,
+    script_forced_stop: bool,
+}
+
+enum QueryCompositor<'a> {
+    Live(&'a Compositor),
+    Projected(Box<Compositor>),
+}
+
+impl QueryCompositor<'_> {
+    fn as_ref(&self) -> &Compositor {
+        match self {
+            Self::Live(compositor) => compositor,
+            Self::Projected(compositor) => compositor,
+        }
+    }
 }
 
 impl SceneProjection {
@@ -337,6 +345,102 @@ impl SceneProjection {
         self.textures.len() < MAX_TEXTURES && rgba_len <= MAX_TEXTURE_BYTES - self.texture_bytes
     }
 
+    fn query_compositor(&self) -> QueryCompositor<'_> {
+        if self.pending_sync_layer_events.is_empty() {
+            return QueryCompositor::Live(&self.compositor);
+        }
+        let mut projected = Compositor::new();
+        projected.sync_query_scene_from(&self.compositor);
+        for event in &self.pending_sync_layer_events {
+            projected.apply_event(event);
+        }
+        QueryCompositor::Projected(Box::new(projected))
+    }
+
+    fn missing_layer_info_assets(&self, id: Option<&str>) -> Vec<(String, String, String)> {
+        let query = self.query_compositor();
+        let compositor = query.as_ref();
+        let now_ms = compositor.clock_ms();
+        let mut seen = HashSet::new();
+        let mut missing = Vec::new();
+        let mut push_layer = |layer: &crate::compositor::Layer| {
+            let props = crate::compositor::build::resolved_props(layer, now_ms);
+            let needs_dimensions =
+                props.clip_rect().is_none() && (props.width.is_none() || props.height.is_none());
+            if !needs_dimensions {
+                return;
+            }
+            let Some(file) = layer
+                .file
+                .as_deref()
+                .filter(|file| !file.is_empty() && !is_video_layer_texture_name(file))
+            else {
+                return;
+            };
+            if self.textures.contains_key(file) || !seen.insert(file.to_owned()) {
+                return;
+            }
+            let resolved = crate::magic_path::resolve_path(&self.magic_paths, file);
+            missing.push((file.to_owned(), format!("{resolved}.png"), resolved));
+        };
+        if let Some(id) = id {
+            if let Some(layer) = compositor.scene().get(id) {
+                push_layer(layer);
+            }
+        } else {
+            let mut layers: Vec<_> = compositor.scene().all_layers().collect();
+            layers.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+            for layer in layers {
+                push_layer(layer);
+            }
+        }
+        missing
+    }
+
+    fn cache_layer_info_asset(
+        &mut self,
+        key: &str,
+        bytes: Option<&[u8]>,
+        final_attempt: bool,
+    ) -> bool {
+        let image = bytes.and_then(decode_texture);
+        let has_image = image.is_some();
+        let rgba_len = image.as_ref().map_or(0, |image| image.as_raw().len());
+        let fits = self.make_texture_room(rgba_len, [key]);
+        if has_image && fits {
+            let texture = image.and_then(|image| {
+                let (width, height) = image.dimensions();
+                let rgba = image.into_raw().into_boxed_slice();
+                let revision = self
+                    .texture_revision
+                    .checked_add(1)
+                    .filter(|id| *id < emote::EMOTE_TEXTURE_BASE)?;
+                self.texture_revision = revision;
+                self.texture_bytes += rgba.len();
+                Some(Arc::new(FrameTexture {
+                    revision,
+                    width,
+                    height,
+                    rgba,
+                }))
+            });
+            if let Some(texture) = texture {
+                let existing = self.textures.insert(key.to_owned(), Some(texture));
+                if let Some(Some(prev)) = existing {
+                    self.texture_bytes -= prev.rgba.len();
+                }
+                return true;
+            }
+        }
+        if final_attempt && !has_image && fits {
+            let existing = self.textures.insert(key.to_owned(), None);
+            if let Some(Some(prev)) = existing {
+                self.texture_bytes -= prev.rgba.len();
+            }
+        }
+        false
+    }
+
     fn layer_info(&self, layer: &crate::compositor::Layer) -> HashMap<String, String> {
         layer_info_entry(
             layer,
@@ -372,7 +476,6 @@ pub(super) struct SceneIo {
     pending_shader: Option<(String, String)>,
     clock_origin_ns: Option<u64>,
     clock_base_ms: u64,
-    tween_handlers: Vec<TweenHandler>,
     pointer: pointer::PointerDispatch,
 }
 
@@ -533,18 +636,44 @@ impl SceneIo {
         let elapsed_ms = self
             .clock_base_ms
             .saturating_add((monotonic_ns - origin) / 1_000_000);
-        let mut scene = self.scene.lock().unwrap();
-        let delta_ms = elapsed_ms - scene.compositor.clock_ms();
-        scene.dirty |= scene.compositor.advance(delta_ms);
-        scene.dirty |= scene.text.advance(delta_ms);
-        scene.dirty |= scene.emote.advance(delta_ms);
-        self.tween_handlers.extend(
+        let completed: Vec<TweenHandler> = {
+            let mut scene = self.scene.lock().unwrap();
+            let delta_ms = elapsed_ms - scene.compositor.clock_ms();
+            scene.dirty |= scene.compositor.advance(delta_ms);
+            scene.dirty |= scene.text.advance(delta_ms);
+            scene.dirty |= scene.emote.advance(delta_ms);
             scene
                 .compositor
                 .poll_tween_events()
                 .into_iter()
-                .filter(|h| h.handler.is_some() || h.file.is_some() || h.label.is_some()),
-        );
+                .filter(|h| h.handler.is_some() || h.file.is_some() || h.label.is_some())
+                .collect()
+        };
+        for h in completed {
+            self.queue_tween_handler(h);
+        }
+    }
+
+    pub(super) fn sync_script_status(&self, computed: u8) -> bool {
+        let mut scene = self.scene.lock().unwrap();
+        if let Some(override_status) = scene.script_status_override.take() {
+            if override_status == 0 {
+                scene.script_forced_stop = false;
+                scene.script_status = 0;
+                return true;
+            }
+            scene.script_forced_stop = true;
+            scene.script_status = override_status;
+            return false;
+        }
+        if !scene.script_forced_stop {
+            scene.script_status = computed;
+        }
+        false
+    }
+
+    pub(super) fn script_forced_stop(&self) -> bool {
+        self.scene.lock().unwrap().script_forced_stop
     }
 
     pub(super) fn asset_pending(&self) -> bool {
@@ -578,9 +707,37 @@ impl SceneIo {
         if let Some(shaders) = shaders {
             scene.shaders = shaders;
         }
-        self.tween_handlers.clear();
         self.pointer = Default::default();
+        scene.script_status_override = None;
+        scene.script_forced_stop = false;
         scene.dirty = true;
+    }
+
+    pub(super) fn reset_for_engine(&mut self, frame: Option<HostFrame>) {
+        self.pending = None;
+        self.pending_font = None;
+        self.pending_shader = None;
+        self.clock_origin_ns = frame.map(|frame| frame.monotonic_ns);
+        self.clock_base_ms = 0;
+        self.pointer = Default::default();
+        {
+            let mut scene = self.scene.lock().unwrap();
+            scene.compositor.reset_for_engine();
+            scene.lua_volumes = Default::default();
+            scene.input = Default::default();
+            scene.video_frames.clear();
+            scene.pending_video_frames.clear();
+            scene.edited = Default::default();
+            scene.emote.clear();
+            scene.shaders = Default::default();
+            scene.group_sync_layers.clear();
+            scene.script_status = 0;
+            scene.script_status_override = None;
+            scene.script_forced_stop = false;
+            scene.text.atlases.clear();
+            scene.dirty = true;
+        }
+        self.restore_text(None);
     }
 
     pub(super) fn snapshot_textures(
@@ -930,13 +1087,15 @@ impl EngineCallbacks for SceneCallbacks {
 
     fn get_layer_info(&self, id: &str) -> Option<HashMap<String, String>> {
         let scene = self.0.lock().unwrap();
-        let layer = scene.compositor.scene().get(id)?;
+        let query = scene.query_compositor();
+        let layer = query.as_ref().scene().get(id)?;
         Some(scene.layer_info(layer))
     }
 
     fn get_layer_info_all(&self) -> Vec<(String, HashMap<String, String>)> {
         let scene = self.0.lock().unwrap();
-        let mut layers: Vec<_> = scene.compositor.scene().all_layers().collect();
+        let query = scene.query_compositor();
+        let mut layers: Vec<_> = query.as_ref().scene().all_layers().collect();
         layers.sort_unstable_by(|a, b| a.id.cmp(&b.id));
         layers
             .into_iter()
@@ -944,11 +1103,45 @@ impl EngineCallbacks for SceneCallbacks {
             .collect()
     }
 
+    fn observe_sync_layer_event(&self, event: &Event) {
+        self.0
+            .lock()
+            .unwrap()
+            .pending_sync_layer_events
+            .push(event.clone());
+    }
+
+    fn clear_sync_layer_events(&self) {
+        self.0.lock().unwrap().pending_sync_layer_events.clear();
+    }
+
+    fn missing_layer_info_assets(&self, id: Option<&str>) -> Vec<(String, String, String)> {
+        self.0.lock().unwrap().missing_layer_info_assets(id)
+    }
+
+    fn cache_layer_info_asset(
+        &self,
+        key: &str,
+        bytes: Option<&[u8]>,
+        final_attempt: bool,
+    ) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .cache_layer_info_asset(key, bytes, final_attempt)
+    }
+
     fn debug(&self, _: i32, _: &str, _: bool) {}
     fn enqueue_tag(&self, _: String, _: HashMap<String, String>) {}
     fn set_event_handler(&self, _: HashMap<String, String>) {}
     fn get_script_status(&self) -> u8 {
-        0
+        let scene = self.0.lock().unwrap();
+        scene.script_status_override.unwrap_or(scene.script_status)
+    }
+    fn set_script_status(&self, status: u8) {
+        let mut scene = self.0.lock().unwrap();
+        scene.script_status_override = Some(status);
+        scene.script_status = status;
     }
     fn get_window_state(&self) -> (bool, bool) {
         self.0.lock().unwrap().input.window_state

@@ -130,6 +130,23 @@ impl ScriptIoSession {
                 progress = self.step()?;
                 continue;
             }
+            if progress == ScriptIoProgress::Event
+                && matches!(self.scenario_event, Some(Event::Reset))
+            {
+                match self.handle_engine_reset() {
+                    Ok(()) => {
+                        progress = self.step()?;
+                        continue;
+                    }
+                    Err(ScriptIoError::Protocol(ProtocolError::WouldBlock)) => {
+                        return Ok(ScriptIoProgress::WouldBlock);
+                    }
+                    Err(error) => {
+                        self.mark_faulted();
+                        return Err(error);
+                    }
+                }
+            }
             let dispatched = match progress {
                 ScriptIoProgress::Event if matches!(self.scenario_event, Some(Event::Exit)) => {
                     self.notify_exit().map(Some)
@@ -213,6 +230,37 @@ impl ScriptIoSession {
                 }
             }
         }
+    }
+
+    fn handle_engine_reset(&mut self) -> Result<(), ScriptIoError> {
+        // Stop active host media first so a WouldBlock retry remains idempotent
+        // before mutating interpreter or scene state.
+        self.audio.reset_for_engine(&mut self.transport)?;
+        self.video.stop_for_shutdown(&mut self.transport)?;
+        self.translations.clear(&mut self.transport);
+        self.transition = None;
+        self.screenshot = Default::default();
+        self.event_filter = None;
+        self.gameplay_checkpoint = None;
+        self.wait_start = None;
+        self.scenario_event = None;
+        self.frame_handler_due = false;
+        self.completed = false;
+        if let Some(scene) = self.scene.as_mut() {
+            scene.reset_for_engine(self.frame);
+        }
+        self.interpreter.reset_execution_state();
+        self.interpreter.set_variable(
+            "s.current_message_layer",
+            asb_interpreter::Value::String(String::new()),
+        );
+        self.reset_control_for_engine();
+        if let Some(boot) = self.boot_script.clone() {
+            self.interpreter.boot(&boot)?;
+        } else {
+            self.completed = true;
+        }
+        Ok(())
     }
 
     fn notify_exit(&mut self) -> Result<ScriptIoProgress, ProtocolError> {
