@@ -8,6 +8,7 @@ mod binary;
 pub mod preprocess;
 
 use crate::error::{Error, Result};
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 pub use preprocess::TagIni;
@@ -67,20 +68,22 @@ impl Script {
     /// [`preprocess::install_tag_ini`]），再解析。预处理是「一行进一行出」，
     /// 指令行号不受影响。
     pub fn parse(name: &str, content: &str) -> Result<Self> {
+        let stripped = strip_block_comments(content);
         // 快路径：预处理指令都以 "[&" 开头，全文没有就跳过整条管线
-        if !content.contains("[&") {
-            return Self::parse_preprocessed(name, content);
+        if !stripped.contains("[&") {
+            return Self::parse_preprocessed(name, &stripped);
         }
-        let pre = preprocess::with_global_tag_ini(|ini| preprocess::preprocess(content, ini));
+        let pre = preprocess::with_global_tag_ini(|ini| preprocess::preprocess(&stripped, ini));
         Self::parse_preprocessed(name, &pre)
     }
 
     /// 从文本解析脚本，显式指定 tag.ini（绕开全局注册表；测试/宿主定制用）
     pub fn parse_with_tag_ini(name: &str, content: &str, tag_ini: Option<&TagIni>) -> Result<Self> {
-        if !content.contains("[&") {
-            return Self::parse_preprocessed(name, content);
+        let stripped = strip_block_comments(content);
+        if !stripped.contains("[&") {
+            return Self::parse_preprocessed(name, &stripped);
         }
-        let pre = preprocess::preprocess(content, tag_ini);
+        let pre = preprocess::preprocess(&stripped, tag_ini);
         Self::parse_preprocessed(name, &pre)
     }
 
@@ -250,6 +253,94 @@ impl Script {
     pub fn is_empty(&self) -> bool {
         self.instructions.is_empty()
     }
+}
+
+/// 剥离 ASB/IET 文本中的 C 风格块注释 `/* ... */`，保留原始换行以维持行号一一对应。
+///
+/// 不改动 `[lua] ... [/lua]` 块内部、`//` 或 `;` 单行注释内以及标签引号字符串里的 `/*`。
+fn strip_block_comments(content: &str) -> Cow<'_, str> {
+    if !content.contains("/*") {
+        return Cow::Borrowed(content);
+    }
+
+    let mut out = String::with_capacity(content.len());
+    let mut in_block_comment = false;
+    let mut in_lua_block = false;
+
+    for raw_line in content.split_inclusive('\n') {
+        let (line, nl) = match raw_line.strip_suffix('\n') {
+            Some(rest) => match rest.strip_suffix('\r') {
+                Some(cr) => (cr, "\r\n"),
+                None => (rest, "\n"),
+            },
+            None => (raw_line, ""),
+        };
+
+        if in_lua_block {
+            out.push_str(line);
+            out.push_str(nl);
+            if line.trim() == "[/lua]" {
+                in_lua_block = false;
+            }
+            continue;
+        }
+
+        if !in_block_comment {
+            let trimmed = line.trim();
+            if trimmed == "[lua]" {
+                in_lua_block = true;
+                out.push_str(line);
+                out.push_str(nl);
+                continue;
+            }
+            if trimmed.starts_with("//") || trimmed.starts_with(';') {
+                out.push_str(line);
+                out.push_str(nl);
+                continue;
+            }
+        }
+
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        let mut in_tag = false;
+        let mut in_quote = false;
+        while i < bytes.len() {
+            if in_block_comment {
+                if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    in_block_comment = false;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+
+            if !in_quote {
+                if !in_tag && bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    out.push_str(&line[i..]);
+                    break;
+                }
+                if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                    in_block_comment = true;
+                    i += 2;
+                    continue;
+                }
+            }
+
+            let ch = line[i..].chars().next().unwrap();
+            match ch {
+                '[' if !in_tag => in_tag = true,
+                ']' if in_tag && !in_quote => in_tag = false,
+                '"' if in_tag => in_quote = !in_quote,
+                _ => {}
+            }
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        out.push_str(nl);
+    }
+
+    Cow::Owned(out)
 }
 
 /// 一行文本的组成段：标签或剧情文本
@@ -719,6 +810,35 @@ mod tests {
             Some("local a = 1\n\nreturn a")
         );
         assert_eq!(script.instructions[1].tag, "stop");
+    }
+
+    #[test]
+    fn test_strip_multiline_block_comments_and_preserve_lines() {
+        let content = concat!(
+            "*top\n",
+            "/*\n",
+            "[var name=\"t.a\" data=\"1\"]\n",
+            "[exit]\n",
+            "*/\n",
+            "[var name=\"t.b\" data=\"a/*keep*/b\"]\n",
+            "// /* single-line comment does not start block\n",
+            "[lua]\n",
+            "local s = \"/* in lua */\"\n",
+            "[/lua]\n",
+            "[stop] /* inline */ [return]\n",
+        );
+        let script = Script::parse("first.iet", content).unwrap();
+        let tags: Vec<&str> = script.instructions.iter().map(|i| i.tag.as_str()).collect();
+        assert_eq!(tags, vec!["var", "__lua_block", "stop", "return"]);
+        assert_eq!(script.instructions[0].line, 6);
+        assert_eq!(script.instructions[0].get("data"), Some("a/*keep*/b"));
+        assert_eq!(script.instructions[1].line, 8);
+        assert_eq!(
+            script.instructions[1].get("code"),
+            Some("local s = \"/* in lua */\"")
+        );
+        assert_eq!(script.instructions[2].line, 11);
+        assert_eq!(script.instructions[3].line, 11);
     }
 
     #[test]

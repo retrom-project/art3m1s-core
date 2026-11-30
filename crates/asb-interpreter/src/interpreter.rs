@@ -356,12 +356,23 @@ pub struct Interpreter {
     compiled_macro_files: HashMap<String, String>,
     resumable_io: bool,
     io_task: Option<crate::io_continuation::IoTask>,
+    /// Function name when `io_task` was started by `[calllua]`, so a Lua script
+    /// error after Host IO resume is logged and continues instead of aborting.
+    io_task_calllua: Option<String>,
     loading_lua: VecDeque<(String, usize, String)>,
     loading_lua_key: Option<(String, usize)>,
     io_filter: Option<PendingLuaFilter>,
     io_resource: Option<PendingHostResource>,
     parked_save_queue: Option<ParkedSaveQueue>,
     deferred_events: Option<DeferredEvents>,
+}
+
+fn is_lua_script_error(err: &mlua::Error) -> bool {
+    match err {
+        mlua::Error::RuntimeError(_) | mlua::Error::SyntaxError { .. } => true,
+        mlua::Error::CallbackError { cause, .. } => is_lua_script_error(cause),
+        _ => false,
+    }
 }
 
 fn json_to_lua_value(lua: &Lua, value: serde_json::Value) -> mlua::Result<mlua::Value> {
@@ -662,6 +673,7 @@ impl Interpreter {
             compiled_macro_files: HashMap::new(),
             resumable_io: false,
             io_task: None,
+            io_task_calllua: None,
             loading_lua: VecDeque::new(),
             loading_lua_key: None,
             io_filter: None,
@@ -776,7 +788,18 @@ impl Interpreter {
             line: self.current_line,
             message: "no Lua IO continuation is waiting".into(),
         })?;
-        let progress = task.step(Some(response))?;
+        let progress = match task.step(Some(response)) {
+            Ok(progress) => progress,
+            Err(Error::LuaError(err)) if is_lua_script_error(&err) => {
+                if let Some(function_name) = self.io_task_calllua.take() {
+                    self.io_task = None;
+                    self.log_calllua_error(&function_name, &err);
+                    return Ok(crate::io_continuation::IoProgress::Completed);
+                }
+                return Err(Error::LuaError(err));
+            }
+            Err(err) => return Err(err),
+        };
         if progress == crate::io_continuation::IoProgress::Completed {
             if let Some(filter) = &mut self.io_filter {
                 let result = task
@@ -790,11 +813,20 @@ impl Interpreter {
                 });
             }
             self.io_task = None;
+            self.io_task_calllua = None;
             if let Some(key) = self.loading_lua_key.take() {
                 self.executed_lua_blocks.insert(key);
             }
         }
         Ok(progress)
+    }
+
+    fn log_calllua_error(&self, function_name: &str, err: &mlua::Error) {
+        self.engine_ctx.lock().unwrap().callbacks.debug(
+            1,
+            &format!("calllua {function_name} 失败: {err}"),
+            false,
+        );
     }
 
     pub fn clear_host_io(&mut self) {
@@ -807,6 +839,7 @@ impl Interpreter {
             }
         }
         self.io_task = None;
+        self.io_task_calllua = None;
         self.loading_lua.clear();
         self.loading_lua_key = None;
         self.io_filter = None;
@@ -2431,14 +2464,32 @@ impl Interpreter {
             if self.resumable_io {
                 if let Some(mut task) =
                     crate::io_continuation::IoTask::call(&self.lua, &function_name, &extra_params)?
-                    && task.step(None)? == crate::io_continuation::IoProgress::Waiting
                 {
-                    self.io_task = Some(task);
-                    return Ok(TagResult::HostIoPending);
+                    match task.step(None) {
+                        Ok(crate::io_continuation::IoProgress::Waiting) => {
+                            self.io_task = Some(task);
+                            self.io_task_calllua = Some(function_name);
+                            return Ok(TagResult::HostIoPending);
+                        }
+                        Ok(crate::io_continuation::IoProgress::Completed) => {}
+                        Err(Error::LuaError(err)) if is_lua_script_error(&err) => {
+                            self.log_calllua_error(&function_name, &err);
+                        }
+                        Err(err) => return Err(err),
+                    }
                 }
                 return Ok(TagResult::Continue);
             }
-            crate::tags::call_lua_function(&self.lua, &function_name, &extra_params)?;
+            if let Err(err) =
+                crate::tags::call_lua_function(&self.lua, &function_name, &extra_params)
+            {
+                match err {
+                    Error::LuaError(lua_err) if is_lua_script_error(&lua_err) => {
+                        self.log_calllua_error(&function_name, &lua_err);
+                    }
+                    other => return Err(other),
+                }
+            }
             return Ok(TagResult::Continue);
         }
 
@@ -6131,6 +6182,145 @@ mod tests {
         assert!(globals.get::<bool>("blj").unwrap_or(false));
         assert!(!globals.get::<bool>("ran_after_wait").unwrap_or(false));
         assert!(it.queued_wait_checkpoints.is_empty());
+    }
+
+    #[test]
+    fn test_calllua_runtime_error_logs_and_continues() {
+        let mut it = Interpreter::default();
+        let logs = Arc::new(Mutex::new(Vec::<(i32, String)>::new()));
+        let logs_cb = Arc::clone(&logs);
+        struct LogCallbacks(Arc<Mutex<Vec<(i32, String)>>>);
+        impl EngineCallbacks for LogCallbacks {
+            fn debug(&self, level: i32, data: &str, _raw: bool) {
+                self.0.lock().unwrap().push((level, data.to_string()));
+            }
+            fn enqueue_tag(&self, _tag: String, _params: HashMap<String, String>) {}
+            fn set_event_handler(&self, _handlers: HashMap<String, String>) {}
+            fn get_script_status(&self) -> u8 { 0 }
+            fn is_key_down(&self, _key_id: u32) -> bool { false }
+            fn is_key_down_edge(&self, _key_id: u32) -> bool { false }
+            fn is_key_up_edge(&self, _key_id: u32) -> bool { false }
+            fn is_decide(&self) -> bool { false }
+            fn get_mouse_point(&self) -> (i32, i32) { (0, 0) }
+            fn get_touch_count(&self) -> u32 { 0 }
+            fn get_touch_point(&self, _index: u32) -> (i32, i32) { (0, 0) }
+            fn is_file_exists(&self, _path: &str) -> bool { false }
+            fn file_write(&self, _path: &str, _data: &[u8]) -> crate::Result<()> { Ok(()) }
+            fn file_operation(&self, _command: &str, _params: HashMap<String, String>) {}
+            fn include(&self, _path: &str) {}
+            fn override_key(&self, _from: u32, _to: u32) {}
+            fn set_flick_sensitivity(&self, _sensitivity: f64) {}
+            fn get_script_block(&self) -> HashMap<String, String> { HashMap::new() }
+            fn get_script_stack(&self) -> Vec<HashMap<String, String>> { Vec::new() }
+            fn get_script_wait_reason(&self) -> u8 { 0 }
+        }
+        it.set_engine_callbacks(Box::new(LogCallbacks(logs_cb)));
+        let script = r#"
+[lua]
+function init_with_missing_hook(e)
+    ran_before = true
+    missing_auth_hook()
+end
+function after_init(e)
+    ran_after = true
+end
+[/lua]
+*main
+[calllua function="init_with_missing_hook"]
+[calllua function="after_init"]
+"#;
+        it.load_script("main", script).unwrap();
+        it.start("main", "main").unwrap();
+        assert!(matches!(it.run().unwrap(), ExecutionResult::Completed));
+        let globals = it.lua().globals();
+        assert!(globals.get::<bool>("ran_before").unwrap_or(false));
+        assert!(globals.get::<bool>("ran_after").unwrap_or(false));
+        let entries = logs.lock().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0, 1);
+        assert!(entries[0].1.contains("init_with_missing_hook"));
+    }
+
+    #[test]
+    fn test_calllua_resumable_io_runtime_error_logs_and_continues() {
+        use crate::io_continuation::{IoProgress, IoRequest, IoResponse};
+        let mut it = Interpreter::default();
+        it.enable_resumable_io().unwrap();
+        let logs = Arc::new(Mutex::new(Vec::<(i32, String)>::new()));
+        let logs_cb = Arc::clone(&logs);
+        struct LogCallbacks(Arc<Mutex<Vec<(i32, String)>>>);
+        impl EngineCallbacks for LogCallbacks {
+            fn debug(&self, level: i32, data: &str, _raw: bool) {
+                self.0.lock().unwrap().push((level, data.to_string()));
+            }
+            fn enqueue_tag(&self, _tag: String, _params: HashMap<String, String>) {}
+            fn set_event_handler(&self, _handlers: HashMap<String, String>) {}
+            fn get_script_status(&self) -> u8 { 0 }
+            fn is_key_down(&self, _key_id: u32) -> bool { false }
+            fn is_key_down_edge(&self, _key_id: u32) -> bool { false }
+            fn is_key_up_edge(&self, _key_id: u32) -> bool { false }
+            fn is_decide(&self) -> bool { false }
+            fn get_mouse_point(&self) -> (i32, i32) { (0, 0) }
+            fn get_touch_count(&self) -> u32 { 0 }
+            fn get_touch_point(&self, _index: u32) -> (i32, i32) { (0, 0) }
+            fn is_file_exists(&self, _path: &str) -> bool { false }
+            fn file_write(&self, _path: &str, _data: &[u8]) -> crate::Result<()> { Ok(()) }
+            fn file_operation(&self, _command: &str, _params: HashMap<String, String>) {}
+            fn include(&self, _path: &str) {}
+            fn override_key(&self, _from: u32, _to: u32) {}
+            fn set_flick_sensitivity(&self, _sensitivity: f64) {}
+            fn get_script_block(&self) -> HashMap<String, String> { HashMap::new() }
+            fn get_script_stack(&self) -> Vec<HashMap<String, String>> { Vec::new() }
+            fn get_script_wait_reason(&self) -> u8 { 0 }
+        }
+        it.set_engine_callbacks(Box::new(LogCallbacks(logs_cb)));
+        let script = r#"
+[lua]
+function init_with_io_and_missing_hook(e)
+    if e:isFileExists("system/extend/auth.lua") then
+        e:include("system/extend/auth.lua")
+        authentication()
+    end
+end
+function after_init(e)
+    ran_after = true
+end
+[/lua]
+*main
+[calllua function="init_with_io_and_missing_hook"]
+[calllua function="after_init"]
+"#;
+        it.load_script("main", script).unwrap();
+        it.start("main", "main").unwrap();
+        assert!(matches!(it.run().unwrap(), ExecutionResult::HostIoPending));
+        assert_eq!(
+            it.pending_host_io(),
+            Some(&IoRequest::Exists {
+                path: "system/extend/auth.lua".to_string()
+            })
+        );
+        assert_eq!(
+            it.resume_host_io(IoResponse::Exists(true)).unwrap(),
+            IoProgress::Waiting
+        );
+        assert_eq!(
+            it.pending_host_io(),
+            Some(&IoRequest::Read {
+                path: "system/extend/auth.lua".to_string()
+            })
+        );
+        assert_eq!(
+            it.resume_host_io(IoResponse::Read(b"-- empty file".to_vec()))
+                .unwrap(),
+            IoProgress::Completed
+        );
+        assert!(it.pending_host_io().is_none());
+        assert!(matches!(it.run().unwrap(), ExecutionResult::Completed));
+        assert!(it.lua().globals().get::<bool>("ran_after").unwrap_or(false));
+        let entries = logs.lock().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0, 1);
+        assert!(entries[0].1.contains("init_with_io_and_missing_hook"));
     }
 
     struct TestCallbacks {
