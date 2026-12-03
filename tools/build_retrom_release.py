@@ -113,7 +113,7 @@ def main():
         "build": {
             "rust": "1.100.0",
             "emscripten": "6.0.9",
-            "node": "24.15.0",
+            "node": subprocess.check_output(["node", "--version"], text=True).strip().removeprefix("v"),
             "esbuild": "0.25.1",
         },
     }
