@@ -18,9 +18,9 @@ ASSETS = (
     "THIRD-PARTY-NOTICES.md",
 )
 REPOSITORY = "https://github.com/retrom-project/art3m1s-core"
-BASELINE = "2c222784776e407b518581a932c0b8164e42f690"
-TAG_PATTERN = r"retrom-core-g2c222784776e-r[1-9][0-9]*(-rc\.[1-9][0-9]*)?"
-DEFAULT_BRANCH = "retrom/g2c222784776e"
+BASELINE = "9c5670d45e993f4633a33132adb633cc5e1e4d3e"
+TAG_PATTERN = r"retrom-core-g9c5670d45e99-r[1-9][0-9]*(-rc\.[1-9][0-9]*)?"
+DEFAULT_BRANCH = "retrom/g9c5670d45e99"
 
 
 def verify(output):

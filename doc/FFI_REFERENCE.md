@@ -1,8 +1,8 @@
 # C FFI 参考
 
-本文件对应当前 [`src/ffi/api.rs`](../src/ffi/api.rs)、
-[`src/ffi/rfvp_api.rs`](../src/ffi/rfvp_api.rs) 和
-[`src/ffi/krkr_api.rs`](../src/ffi/krkr_api.rs) 的三张版本化 ABI。
+本文件对应当前 [`src/ffi/artemis/api.rs`](../src/ffi/artemis/api.rs)、
+[`src/ffi/engines/rfvp.rs`](../src/ffi/engines/rfvp.rs) 和
+[`src/ffi/engines/krkr/mod.rs`](../src/ffi/engines/krkr/mod.rs) 的三张版本化 ABI。
 
 core 的主要入口是：
 
@@ -215,6 +215,18 @@ RFVP 有自己的 runtime 句柄、输入事件、音频命令和 surface 调用
 
 ```c
 const Art3m1sRfvpApiV1 *art3m1s_rfvp_get_api_v1(size_t *out_size);
+```
+
+使用 `rfvp-engine` 构建的聚合库也提供下列 Host 入口。它使用同一函数表布局，由 v2
+会话提供完整帧，Host 调用原有的 surface、音频和翻译函数。绘制及 surface 操作仍遵循
+Host 的单线程约定。`runtime_set_log_callback` 为空，日志通过轮询获取。
+目录版 v2 由 Host 提供项目文件和存档存储，存档沿用 `rfvp_global.bin` 和 `rfvp_sNNN.bin`。
+独立 Host 可调用 [RFVP v2 表](abi/art3m1s_rfvp_v2.h) 的 `open_with_io` 注入两套命名空间，
+也可以继续使用 `open_directory`。回调由运行库串行调用，可从原生线程进入。关闭会话后才可释放
+回调上下文。旧 v2 调用方可按原来的函数表前缀长度查询。
+
+```c
+const Art3m1sRfvpApiV1 *art3m1s_rfvp_get_replay_host_v1(size_t *out_size);
 ```
 
 核心常量如下：
@@ -636,7 +648,11 @@ KRKR 的 Host 侧语义和生命周期如下：
   Artemis media event 复用给 KRKR。宿主必须每次检查 `struct_size`，并对可选函数指针
   做 NULL 检查。
 
-## Siglus ABI（v1）
+## Siglus ABI
+
+`art3m1s_siglus_get_api_v2(size_t *out_size)` 返回与 v1 布局相同的前缀，`abi_version` 为 2，`struct_size` 为整个 v2 表的大小。表末尾追加 `runtime_create_with_save_dir(const char *root_utf8, const char *save_dir_utf8, int32_t backend, uint64_t *out_handle)`。`save_dir_utf8` 指向此游戏的存档目录，传空指针时使用项目目录内的存档。游戏原有的编号存档、全局数据、设置、已读标记和缩略图会在首次打开时复制到新目录，已有目标文件保留。
+
+### v1
 
 仅当 core 构建包含 `siglus-engine` 时导出
 `const SiglusApiV1 *art3m1s_siglus_get_api_v1(size_t *out_size)`。

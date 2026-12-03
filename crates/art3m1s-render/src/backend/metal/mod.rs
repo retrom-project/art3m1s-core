@@ -17,8 +17,8 @@ use crate::draw::{
     TextureInfo, TextureProvider,
 };
 use crate::hlsl::{
-    CompiledShader, ShaderCompiler, ShaderRegistry, ShaderResourceKind, ShaderRuntimeParameters,
-    ShaderTexture,
+    CompiledShader, ShaderAddress, ShaderCompiler, ShaderFilter, ShaderRegistry,
+    ShaderResourceKind, ShaderRuntimeParameters, ShaderSampler, ShaderTexture,
 };
 use crate::post_process::{PostProcessPass, PostProcessPipeline, RenderDimensions, UpscaleMode};
 use objc2::msg_send;
@@ -33,14 +33,15 @@ use objc2_metal::{
     MTLDevice, MTLFunction, MTLIndexType, MTLLibrary, MTLLoadAction, MTLOrigin, MTLPixelFormat,
     MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
     MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResourceOptions, MTLSamplerAddressMode,
-    MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerState, MTLScissorRect, MTLSize,
-    MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureType,
-    MTLTextureUsage, MTLViewport,
+    MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerMipFilter, MTLSamplerState,
+    MTLScissorRect, MTLSize, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor,
+    MTLTextureType, MTLTextureUsage, MTLViewport,
 };
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 mod core_video;
 #[cfg(all(target_os = "macos", feature = "metal-dxvk"))]
 mod dxvk;
+mod projected;
 #[cfg(all(target_os = "macos", feature = "gl"))]
 use super::gl::MetalEffectDraw;
 use std::cell::Cell;
@@ -87,6 +88,10 @@ struct SpriteUniforms {
     emote_blend_mode: [f32; 4],
     emote_clip_rect: [f32; 4],
     emote_wipe: [f32; 4],
+    sample_rect: [f32; 4],
+    sprite_effect: [f32; 4],
+    copy_source: [f32; 4],
+    copy_destination: [f32; 4],
 }
 
 #[repr(C)]
@@ -209,6 +214,7 @@ struct MetalShader {
     _library: Retained<ProtocolObject<dyn MTLLibrary>>,
     function: Function,
     compiled: CompiledShader,
+    samplers: HashMap<u32, Retained<ProtocolObject<dyn MTLSamplerState>>>,
 }
 
 struct MetalBuffer {
@@ -302,6 +308,9 @@ enum MetalSurface {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum ShaderKind {
     Sprite,
+    OldMovie,
+    Projected,
+    PresentAntialias,
     Unpremultiply,
     AlphaMask,
     GroupComposite,
@@ -315,6 +324,7 @@ const DXVK_STRAIGHT_ALPHA_INPUT: &str = "__art3m1s_dxvk_straight_alpha_input";
 enum PipelineBlend {
     Replace,
     Draw(BlendMode),
+    Projected(crate::host::ProjectedBlend),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -338,6 +348,8 @@ pub struct MetalBackend {
     library: Retained<ProtocolObject<dyn MTLLibrary>>,
     sampler: Retained<ProtocolObject<dyn MTLSamplerState>>,
     nearest_sampler: Retained<ProtocolObject<dyn MTLSamplerState>>,
+    projected_samplers: HashMap<(bool, bool, [crate::host::AddressMode; 2]), Retained<ProtocolObject<dyn MTLSamplerState>>>,
+    pending_mips: HashSet<TextureId>,
     quad_vertex: MetalBuffer,
     quad_index: MetalBuffer,
     white_texture: Texture,
@@ -457,6 +469,8 @@ impl MetalBackend {
             library,
             sampler,
             nearest_sampler,
+            projected_samplers: HashMap::new(),
+            pending_mips: HashSet::new(),
             quad_vertex,
             quad_index,
             white_texture,
@@ -646,6 +660,7 @@ impl MetalBackend {
             .retain(|_, upload| upload.output_id != texture);
         self.video_leases.retain(|_, id| *id != texture);
         self.texture_revisions.remove(&texture);
+        self.pending_mips.remove(&texture);
         if let Some(texture) = self.textures.remove(&texture) {
             self.retire_texture(texture);
             self.content_revision = self.content_revision.wrapping_add(1);
@@ -699,6 +714,9 @@ impl MetalBackend {
             },
         );
         self.mark_texture_changed(id);
+        if desc.usage.contains(TextureUsage::MIPMAPPED) {
+            self.pending_mips.insert(id);
+        }
         if let Some(started) = started {
             self.profile_texture_upload_ns.set(
                 self.profile_texture_upload_ns
@@ -1291,7 +1309,7 @@ fn create_texture(
             pixel_format(desc.format),
             desc.extent.width as usize,
             desc.extent.height as usize,
-            false,
+            desc.usage.contains(TextureUsage::MIPMAPPED),
         )
     };
     descriptor.setTextureType(MTLTextureType::Type2D);
@@ -1352,6 +1370,35 @@ fn create_sampler(
     device
         .newSamplerStateWithDescriptor(&desc)
         .ok_or_else(|| "failed to create Metal sampler".to_string())
+}
+
+fn create_runtime_sampler(
+    device: &ProtocolObject<dyn MTLDevice>,
+    state: ShaderSampler,
+) -> Result<Retained<ProtocolObject<dyn MTLSamplerState>>, String> {
+    let filter = |filter| match filter {
+        ShaderFilter::Point => MTLSamplerMinMagFilter::Nearest,
+        ShaderFilter::Linear => MTLSamplerMinMagFilter::Linear,
+    };
+    let address = |address| match address {
+        ShaderAddress::Clamp => MTLSamplerAddressMode::ClampToEdge,
+        ShaderAddress::Wrap => MTLSamplerAddressMode::Repeat,
+        ShaderAddress::Mirror => MTLSamplerAddressMode::MirrorRepeat,
+        ShaderAddress::Border => MTLSamplerAddressMode::ClampToZero,
+    };
+    let desc = MTLSamplerDescriptor::new();
+    desc.setMinFilter(filter(state.min));
+    desc.setMagFilter(filter(state.mag));
+    desc.setSAddressMode(address(state.address_u));
+    desc.setTAddressMode(address(state.address_v));
+    desc.setMipFilter(match state.mip {
+        None => MTLSamplerMipFilter::NotMipmapped,
+        Some(ShaderFilter::Point) => MTLSamplerMipFilter::Nearest,
+        Some(ShaderFilter::Linear) => MTLSamplerMipFilter::Linear,
+    });
+    device
+        .newSamplerStateWithDescriptor(&desc)
+        .ok_or_else(|| "failed to create Metal runtime sampler".to_owned())
 }
 
 fn texture_data_bytes<'a>(data: &'a TextureData<'a>) -> Option<&'a [u8]> {
@@ -1754,6 +1801,9 @@ impl GpuBackend for MetalBackend {
         } else {
             stored.opaque && matches!(update.data, TextureData::Rgba8(rgba) if rgba_is_opaque(rgba))
         };
+        if stored.desc.usage.contains(TextureUsage::MIPMAPPED) {
+            self.pending_mips.insert(texture);
+        }
         self.mark_texture_changed(texture);
         Ok(())
     }
@@ -2012,6 +2062,15 @@ impl GpuBackend for MetalBackend {
 
     fn render(&mut self, frame: &DrawList) -> RenderRegion {
         self.render_with_clear_color(frame, [0.0, 0.0, 0.0, 1.0])
+    }
+
+    fn render_projected(
+        &mut self,
+        triangles: &[crate::host::ProjectedTriangle],
+        presentation: bool,
+    ) -> Result<RenderRegion, String> {
+        self.encode_projected(triangles, presentation)?;
+        Ok(RenderRegion::Full)
     }
 
     fn render_with_clear_color(&mut self, frame: &DrawList, color: [f32; 4]) -> RenderRegion {
@@ -2477,8 +2536,17 @@ impl GpuBackend for MetalBackend {
                 ),
             )
         })?;
+        let samplers = compiled
+            .samplers
+            .iter()
+            .map(|(&binding, &state)| {
+                create_runtime_sampler(&self.device, state).map(|sampler| (binding, sampler))
+            })
+            .collect::<Result<_, _>>()
+            .map_err(|error| ShaderCompileError::new(name, error))?;
         let shader = MetalShader {
             _library: library,
+            samplers,
             function,
             compiled,
         };
@@ -3297,6 +3365,7 @@ impl MetalBackend {
                     .get(&command.texture)
                     .map(|texture| texture.raw.clone())
             })
+            .or_else(|| (command.texture == TextureId(0)).then(|| self.white_texture.clone()))
             .ok_or_else(|| format!("unknown Metal texture {:?}", command.texture))?;
         let mask = mask_override
             .cloned()
@@ -3379,12 +3448,22 @@ impl MetalBackend {
                                 resource.binding as usize,
                             ),
                         ShaderResourceKind::Sampler => encoder.setFragmentSamplerState_atIndex(
-                            Some(sampler),
+                            Some(shader.samplers.get(&resource.binding).unwrap_or(sampler)),
                             resource.binding as usize,
                         ),
                         ShaderResourceKind::UniformBuffer => {}
                     }
                 }
+            }
+        } else if shader == ShaderKind::OldMovie {
+            let parameters = old_movie_uniforms(command);
+            unsafe {
+                encoder.setFragmentTexture_atIndex(Some(&source), 0);
+                encoder.setFragmentBytes_length_atIndex(
+                    value_bytes(&parameters),
+                    std::mem::size_of_val(&parameters),
+                    0,
+                );
             }
         } else {
             unsafe {
@@ -3518,9 +3597,16 @@ impl MetalBackend {
         if let Some(pipeline) = self.pipelines.get(&key) {
             return Ok(pipeline.raw.clone());
         }
-        let vertex_name = NSString::from_str("sprite_vertex");
+        let vertex_name = NSString::from_str(if key.shader == ShaderKind::Projected {
+            "projected_vertex"
+        } else {
+            "sprite_vertex"
+        });
         let fragment_name = NSString::from_str(match key.shader {
             ShaderKind::Sprite => "sprite_fragment",
+            ShaderKind::OldMovie => "old_movie_fragment",
+            ShaderKind::Projected => "projected_fragment",
+            ShaderKind::PresentAntialias => "present_antialias_fragment",
             ShaderKind::Unpremultiply => "unpremultiply_fragment",
             ShaderKind::AlphaMask => "alpha_mask_fragment",
             ShaderKind::GroupComposite => "group_composite_fragment",
@@ -3559,8 +3645,17 @@ impl MetalBackend {
 
     fn shader_kind(&self, effect: Option<&ShaderEffect>) -> ShaderKind {
         match effect.map(|effect| effect.name.as_str()) {
-            Some(crate::shader::SPRITE_NEAREST_SHADER) => ShaderKind::Sprite,
+            Some(
+                crate::shader::SPRITE_NEAREST_SHADER
+                | crate::shader::SPRITE_RESAMPLE_SHADER
+                | crate::shader::SPRITE_MONOCHROME_SHADER
+                | crate::shader::SPRITE_MOSAIC_SHADER
+                | crate::shader::SPRITE_PIXEL_COPY_SHADER
+                | crate::shader::SPRITE_RULE_REVEAL_SHADER,
+            ) => ShaderKind::Sprite,
+            Some(crate::shader::SPRITE_OLD_MOVIE_SHADER) => ShaderKind::OldMovie,
             Some(DXVK_STRAIGHT_ALPHA_INPUT) => ShaderKind::Unpremultiply,
+            Some(crate::shader::PRESENT_ANTIALIAS_SHADER) => ShaderKind::PresentAntialias,
             Some(crate::shader::ALPHA_MASK_SHADER) => ShaderKind::AlphaMask,
             Some(crate::shader::GROUP_COMPOSITE_SHADER) => ShaderKind::GroupComposite,
             Some(crate::shader::RULE_TRANS_SHADER) => ShaderKind::RuleTransition,
@@ -3673,8 +3768,19 @@ impl MetalBackend {
                 uv_scale: [1.0, 1.0],
                 quad_size: [self.scene_size.width as f32, self.scene_size.height as f32],
             },
-            clip_bounds: damage,
-            shader: None,
+            clip_bounds: damage.map(|rect| {
+                crate::post_process::expand_antialias_damage(
+                    rect,
+                    self.scene_size,
+                    Extent2D::new(source.width() as u32, source.height() as u32),
+                )
+            }),
+            shader: Some(ShaderEffect {
+                name: crate::shader::PRESENT_ANTIALIAS_SHADER.into(),
+                uniforms: Default::default(),
+                mask_texture: None,
+                user_texture: None,
+            }),
             mesh: None,
             stencil: None,
             native_emote: None,
@@ -3800,6 +3906,7 @@ fn apply_blend(
     attachment.setAlphaBlendOperation(MTLBlendOperation::Add);
     match blend {
         PipelineBlend::Replace => unreachable!(),
+        PipelineBlend::Projected(mode) => projected::apply_blend(attachment, mode),
         PipelineBlend::Draw(BlendMode::Alpha) => {
             attachment.setSourceRGBBlendFactor(MTLBlendFactor::SourceAlpha);
             attachment.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
@@ -3850,6 +3957,25 @@ fn apply_blend(
             attachment.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
             attachment.setSourceAlphaBlendFactor(MTLBlendFactor::Zero);
             attachment.setDestinationAlphaBlendFactor(MTLBlendFactor::One);
+        }
+        PipelineBlend::Draw(mode @ (BlendMode::Opaque | BlendMode::Product
+            | BlendMode::DestinationSquared | BlendMode::Minimum | BlendMode::Maximum
+            | BlendMode::Subtract)) => {
+            use MTLBlendFactor as Factor;
+            use MTLBlendOperation as Operation;
+            let (op, src, dst) = match mode {
+                BlendMode::Opaque => (Operation::Add, Factor::One, Factor::Zero),
+                BlendMode::Product => (Operation::Add, Factor::DestinationColor, Factor::Zero),
+                BlendMode::DestinationSquared => (Operation::Add, Factor::Zero, Factor::DestinationColor),
+                BlendMode::Minimum => (Operation::Min, Factor::One, Factor::One),
+                BlendMode::Maximum => (Operation::Max, Factor::One, Factor::One),
+                _ => (Operation::ReverseSubtract, Factor::One, Factor::One),
+            };
+            attachment.setRgbBlendOperation(op);
+            attachment.setSourceRGBBlendFactor(src);
+            attachment.setDestinationRGBBlendFactor(dst);
+            attachment.setSourceAlphaBlendFactor(Factor::Zero);
+            attachment.setDestinationAlphaBlendFactor(Factor::One);
         }
         PipelineBlend::Draw(BlendMode::NativeScreen) => {
             attachment.setSourceRGBBlendFactor(MTLBlendFactor::OneMinusDestinationColor);
@@ -3934,12 +4060,68 @@ fn vertex_uniforms(command: &DrawCommand, stage: Extent2D) -> VertexUniforms {
     }
 }
 
+fn old_movie_uniforms(command: &DrawCommand) -> [[f32; 4]; 6] {
+    let mut uniforms = [[0.0; 4]; 6];
+    if let Some(effect) = &command.shader {
+        for (row, name) in uniforms[..2].iter_mut().zip(["film", "seed"]) {
+            if let Some(values) = effect.uniforms.get(name) {
+                for (field, value) in row.iter_mut().zip(values.iter().copied()) {
+                    *field = if value.is_finite() { value } else { 0.0 };
+                }
+            }
+        }
+        if let Some(scratches) = effect.uniforms.get("scratches") {
+            for (row, scratch) in uniforms[2..].iter_mut().zip(scratches.chunks_exact(3)) {
+                if scratch.iter().all(|value| value.is_finite()) {
+                    row[..3].copy_from_slice(scratch);
+                }
+            }
+        }
+    }
+    uniforms
+}
+
 fn sprite_uniforms(command: &DrawCommand) -> SpriteUniforms {
     let material = command.native_emote;
     let default_colors = [[1.0; 4]; 4];
     let colors = material
         .map(|material| material.corner_colors)
         .unwrap_or(default_colors);
+    let sprite_effect = command.shader.as_ref().map_or([0.0; 4], |effect| {
+        let scalar = |name: &str, default| {
+            effect
+                .uniforms
+                .get(name)
+                .and_then(|values| values.first())
+                .copied()
+                .filter(|value| value.is_finite())
+                .unwrap_or(default)
+        };
+        match effect.name.as_str() {
+            crate::shader::SPRITE_MOSAIC_SHADER => {
+                [scalar("block_size", 1.0).round().max(1.0), 0.0, 0.0, 0.0]
+            }
+            crate::shader::SPRITE_MONOCHROME_SHADER => [0.0, 2.0, scalar("invert_input", 0.0), 0.0],
+            crate::shader::SPRITE_PIXEL_COPY_SHADER => [0.0, 3.0, 0.0, 0.0],
+            crate::shader::SPRITE_RULE_REVEAL_SHADER => [
+                0.0,
+                1.0,
+                scalar("progress", 0.0).clamp(0.0, 1.0),
+                scalar("soft", 0.0),
+            ],
+            _ => [0.0; 4],
+        }
+    });
+    let copy_rect = |name| {
+        command
+            .shader
+            .as_ref()
+            .filter(|effect| effect.name == crate::shader::SPRITE_PIXEL_COPY_SHADER)
+            .and_then(|effect| effect.uniforms.get(name))
+            .and_then(|values| <[f32; 4]>::try_from(values.as_slice()).ok())
+            .filter(|values| values.iter().all(|value| value.is_finite()))
+            .unwrap_or([0.0; 4])
+    };
     SpriteUniforms {
         opacity_flags: [
             command.opacity,
@@ -3967,6 +4149,10 @@ fn sprite_uniforms(command: &DrawCommand) -> SpriteUniforms {
         emote_clip_rect: material
             .map(|value| value.clip_rect)
             .unwrap_or([0.0, 0.0, 1.0, 1.0]),
+        sample_rect: crate::shader::sprite_sample_rect(command),
+        sprite_effect,
+        copy_source: copy_rect("source"),
+        copy_destination: copy_rect("destination"),
         emote_wipe: material
             .map(|value| [value.wipe[0], value.wipe[1], value.wipe[2], 0.0])
             .unwrap_or([0.0; 4]),
@@ -4186,6 +4372,149 @@ mod tests {
                 height: 20,
             })
         );
+    }
+
+    #[test]
+    fn native_metal_hlsl_uses_declared_textures_and_sampler_states() {
+        let extent = Extent2D::new(1, 1);
+        let mut backend = match MetalBackend::new(1, 1) {
+            Ok(backend) => backend,
+            Err(error) if error == "Metal system device is unavailable" => return,
+            Err(error) => panic!("{error}"),
+        };
+        let source = backend
+            .upload_rgba("fore", 1, 1, &[64, 0, 0, 255])
+            .unwrap()
+            .0;
+        let user = backend
+            .upload_rgba("user", 2, 1, &[32, 0, 0, 255, 224, 0, 0, 255])
+            .unwrap()
+            .0;
+        backend
+            .register_hlsl_shader(
+                "sampler-states",
+                br#"
+texture textureFore;
+texture textureUser;
+sampler samplerFore = sampler_state {
+    Texture = <textureUser>;
+    MinFilter = LINEAR;
+    MagFilter = POINT;
+    AddressU = WRAP;
+};
+sampler smooth = sampler_state {
+    texture = <textureUser>;
+    MinFilter = POINT;
+    MagFilter = LINEAR;
+    AddressU = CLAMP;
+};
+sampler original = sampler_state { Texture = <textureFore>; };
+void ps() {
+    result = float4(tex2D(samplerFore, float2(1.4, 0.5)).r,
+                    tex2D(smooth, float2(0.5, 0.5)).r,
+                    tex2D(original, float2(0.5, 0.5)).r, 1.0);
+}
+"#,
+            )
+            .unwrap();
+        let mut command = solid_command(extent, [1.0; 3], 1.0, None);
+        command.texture = source;
+        command.shader = Some(ShaderEffect {
+            name: "sampler-states".into(),
+            uniforms: Default::default(),
+            mask_texture: None,
+            user_texture: Some(user),
+        });
+        let mut list = DrawList::default();
+        list.commands.push(command);
+        backend.begin_frame(FrameTarget::Main).unwrap();
+        backend.render(&list);
+        backend.end_frame();
+        assert_eq!(
+            backend.readback_owned(FrameTarget::Main, extent).unwrap(),
+            [32, 128, 64, 255]
+        );
+    }
+
+    #[test]
+    fn native_metal_mosaic_samples_each_block_origin() {
+        let size = Extent2D::new(5, 3);
+        let mut backend = match MetalBackend::new(size.width, size.height) {
+            Ok(backend) => backend,
+            Err(error) if error == "Metal system device is unavailable" => return,
+            Err(error) => panic!("{error}"),
+        };
+        let source: Vec<u8> = (0..3)
+            .flat_map(|y| (0..5).flat_map(move |x| [x * 37 + 1, y * 67 + 3, x + y, 255]))
+            .collect();
+        let texture = backend.upload_rgba("mosaic", 5, 3, &source).unwrap().0;
+        let mut command = solid_command(size, [1.0; 3], 1.0, None);
+        command.texture = texture;
+        command.size = TextureInfo {
+            width: 5,
+            height: 3,
+        };
+        command.shader = Some(ShaderEffect {
+            name: crate::shader::SPRITE_MOSAIC_SHADER.into(),
+            uniforms: [("block_size".into(), vec![2.0])].into(),
+            mask_texture: None,
+            user_texture: None,
+        });
+        let mut frame = DrawList::new();
+        frame.push(command);
+        backend.begin_frame(FrameTarget::Main).unwrap();
+        backend.render(&frame);
+        backend.end_frame();
+        let pixels = backend.readback_owned(FrameTarget::Main, size).unwrap();
+        for y in 0..3 {
+            for x in 0..5 {
+                let index = (y * 5 + x) * 4;
+                let origin = (y / 2 * 2 * 5 + x / 2 * 2) * 4;
+                assert_eq!(&pixels[index..index + 4], &source[origin..origin + 4]);
+            }
+        }
+    }
+
+    #[test]
+    fn native_metal_rule_reveal_multiplies_source_alpha_and_opacity() {
+        let size = Extent2D::new(4, 1);
+        let mut backend = match MetalBackend::new(size.width, size.height) {
+            Ok(backend) => backend,
+            Err(error) if error == "Metal system device is unavailable" => return,
+            Err(error) => panic!("{error}"),
+        };
+        let source = backend
+            .upload_rgba("rule-source", 1, 1, &[255, 0, 0, 128])
+            .unwrap()
+            .0;
+        let mask: Vec<u8> = [0, 64, 128, 255]
+            .into_iter()
+            .flat_map(|red| [red, 0, 0, 255])
+            .collect();
+        let mask = backend.upload_rgba("rule-mask", 4, 1, &mask).unwrap().0;
+        for (soft, expected) in [(0.0, [64, 64, 0, 0]), (1.0, [64, 48, 32, 0])] {
+            let mut command = solid_command(size, [1.0; 3], 0.5, None);
+            command.texture = source;
+            command.shader = Some(ShaderEffect {
+                name: crate::shader::SPRITE_RULE_REVEAL_SHADER.into(),
+                uniforms: [("progress".into(), vec![0.5]), ("soft".into(), vec![soft])]
+                    .into(),
+                mask_texture: Some(mask),
+                user_texture: None,
+            });
+            let mut frame = DrawList::new();
+            frame.push(command);
+            backend.begin_frame(FrameTarget::Main).unwrap();
+            backend.render(&frame);
+            backend.end_frame();
+            let pixels = backend.readback_owned(FrameTarget::Main, size).unwrap();
+            for (pixel, red) in pixels.chunks_exact(4).zip(expected) {
+                assert!(
+                    pixel[0].abs_diff(red) <= 1 && pixel[1..] == [0, 0, 255],
+                    "soft={soft}: expected red={red}, read {pixel:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -4416,12 +4745,15 @@ mod tests {
     }
 
     #[test]
-    fn shared_present_keeps_undamaged_pixels() {
-        let Ok(mut backend) = MetalBackend::new(2, 2) else {
-            return;
+    fn shared_present_smooths_diagonal_and_updates_damage_halo() {
+        let mut backend = match MetalBackend::new(8, 8) {
+            Ok(backend) => backend,
+            Err(error) if error == "Metal system device is unavailable" => return,
+            Err(error) => panic!("{error}"),
         };
+        let size = Extent2D::new(8, 8);
         let surface = backend
-            .create_render_target("present-surface", RenderTargetDesc::sampled_rgba8(2, 2))
+            .create_render_target("present-surface", RenderTargetDesc::sampled_rgba8(8, 8))
             .unwrap();
         backend
             .begin_frame(FrameTarget::Offscreen(surface.id))
@@ -4429,28 +4761,36 @@ mod tests {
         backend.clear([0.0, 1.0, 0.0, 1.0]);
         backend.end_frame();
 
-        let red = backend
+        let diagonal: Vec<_> = (0..8)
+            .flat_map(|y| {
+                (0..8).flat_map(move |x| {
+                    let value = if x >= y { 255 } else { 0 };
+                    [value, value, value, 255]
+                })
+            })
+            .collect();
+        let source = backend
             .create_texture(
-                "red",
-                TextureDesc::sampled_rgba8(1, 1),
-                TextureData::Rgba8(&[255, 0, 0, 255]),
+                "diagonal",
+                TextureDesc::sampled_rgba8(8, 8),
+                TextureData::Rgba8(&diagonal),
             )
-            .expect("red texture");
+            .unwrap();
         let mut frame = DrawList::new();
         frame.push(DrawCommand {
-            texture: red,
+            texture: source,
             size: TextureInfo {
-                width: 1,
-                height: 1,
+                width: 8,
+                height: 8,
             },
             transform: glam::Affine2::IDENTITY,
             opacity: 1.0,
             blend: BlendMode::Alpha,
             color: ColorFilter::default(),
             clip: ClipRect {
-                uv_offset: [0.0, 0.0],
-                uv_scale: [1.0, 1.0],
-                quad_size: [2.0, 2.0],
+                uv_offset: [0.0; 2],
+                uv_scale: [1.0; 2],
+                quad_size: [8.0; 2],
             },
             clip_bounds: None,
             shader: None,
@@ -4461,30 +4801,35 @@ mod tests {
         backend.begin_frame(FrameTarget::Main).unwrap();
         backend.render(&frame);
         backend.end_frame();
-
-        let texture = backend
-            .textures
-            .get(&surface.color)
-            .expect("present surface texture")
-            .raw
-            .clone();
-        let handle = Retained::as_ptr(&texture) as *mut std::ffi::c_void;
         backend
             .set_native_surface(NativeSurface {
                 kind: NativeSurfaceKind::AppleMetalTexture,
-                handle,
-                extent: Extent2D::new(2, 2),
+                handle: Retained::as_ptr(&backend.textures[&surface.color].raw)
+                    as *mut std::ffi::c_void,
+                extent: size,
             })
             .unwrap();
-        backend.present(Some([0.0, 0.0, 1.0, 1.0])).unwrap();
+        backend.present(Some([3.0, 3.0, 4.0, 4.0])).unwrap();
 
         let pixels = backend
-            .readback_owned(FrameTarget::Offscreen(surface.id), Extent2D::new(2, 2))
+            .readback_owned(FrameTarget::Offscreen(surface.id), size)
             .unwrap();
-        assert_eq!(&pixels[0..4], &[255, 0, 0, 255]);
-        assert_eq!(&pixels[4..8], &[0, 255, 0, 255]);
-        assert_eq!(&pixels[8..12], &[0, 255, 0, 255]);
-        assert_eq!(&pixels[12..16], &[0, 255, 0, 255]);
+        let pixel = |x: usize, y: usize| -> [u8; 4] {
+            let offset = (y * 8 + x) * 4;
+            pixels[offset..offset + 4].try_into().unwrap()
+        };
+        assert_eq!(pixel(0, 0), [0, 255, 0, 255]);
+        assert_eq!(pixel(5, 2), [255; 4]);
+        let bright = pixel(3, 3);
+        let dark = pixel(3, 4);
+        assert!((180..=240).contains(&bright[0]), "edge pixel: {bright:?}");
+        assert!((15..=75).contains(&dark[0]), "halo pixel: {dark:?}");
+        assert_eq!(bright[3], 255);
+        assert_eq!(dark[3], 255);
+        assert_eq!(
+            backend.readback_owned(FrameTarget::Main, size).unwrap(),
+            diagonal
+        );
     }
 
     #[test]

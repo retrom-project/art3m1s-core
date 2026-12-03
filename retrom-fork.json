@@ -1,18 +1,18 @@
 {
   "schemaVersion": 1,
   "forkRepository": "https://github.com/retrom-project/art3m1s-core",
-  "defaultBranch": "retrom/g2c222784776e",
+  "defaultBranch": "retrom/g9c5670d45e99",
   "upstreamMirrorBranch": "master",
   "upstreams": [
     {
       "role": "engine",
       "repository": "https://github.com/Alphaly2K/art3m1s-core",
       "refType": "COMMIT",
-      "ref": "2c222784776e407b518581a932c0b8164e42f690",
-      "commit": "2c222784776e407b518581a932c0b8164e42f690"
+      "ref": "9c5670d45e993f4633a33132adb633cc5e1e4d3e",
+      "commit": "9c5670d45e993f4633a33132adb633cc5e1e4d3e"
     }
   ],
-  "releaseTagPattern": "^retrom-core-g2c222784776e-r[1-9][0-9]*(-rc\\.[1-9][0-9]*)?$",
+  "releaseTagPattern": "^retrom-core-g9c5670d45e99-r[1-9][0-9]*(-rc\\.[1-9][0-9]*)?$",
   "adapterAbi": "artemis-host-v1",
   "releaseAssets": [
     "artemis.mjs",

@@ -2,7 +2,10 @@
 
 use crate::backend::*;
 use crate::draw::*;
-use crate::hlsl::{CompiledShader, ShaderCompiler, ShaderRegistry, ShaderRuntimeParameters};
+use crate::hlsl::{
+    CompiledShader, DEFAULT_SAMPLER_BINDING, MAX_EXPLICIT_SAMPLERS, ShaderAddress, ShaderCompiler,
+    ShaderFilter, ShaderRegistry, ShaderResourceKind, ShaderRuntimeParameters, ShaderSampler,
+};
 use crate::post_process::{PostProcessPipeline, RenderDimensions};
 use ash::{Device, Entry, Instance, vk};
 use std::cell::Cell;
@@ -43,6 +46,7 @@ struct SpriteUniforms {
     emote_blend_mode: [f32; 4],
     emote_clip_rect: [f32; 4],
     emote_wipe: [f32; 4],
+    sample_rect: [f32; 4],
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -185,6 +189,7 @@ struct Swapchain {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum ShaderKind {
     Sprite,
+    PresentAntialias,
     AlphaMask,
     GroupComposite,
     RuleTransition,
@@ -216,6 +221,7 @@ struct PipelineKey {
 struct ShaderModules {
     vertex: vk::ShaderModule,
     sprite: vk::ShaderModule,
+    present_antialias: vk::ShaderModule,
     alpha_mask: vk::ShaderModule,
     group: vk::ShaderModule,
     rule: vk::ShaderModule,
@@ -242,6 +248,7 @@ pub struct VulkanBackend {
     custom_pipeline_layout: vk::PipelineLayout,
     sampler: vk::Sampler,
     nearest_sampler: vk::Sampler,
+    runtime_samplers: HashMap<ShaderSampler, vk::Sampler>,
     shaders: ShaderModules,
     render_passes: HashMap<vk::Format, vk::RenderPass>,
     pipelines: HashMap<PipelineKey, vk::Pipeline>,
@@ -251,6 +258,8 @@ pub struct VulkanBackend {
     white: Image,
     transparent: Image,
     main: PrivateTarget,
+    antialias_target: Option<PrivateTarget>,
+    antialias_ready: bool,
     scene_size: Extent2D,
     output_size: Extent2D,
     post_process: PostProcessPipeline,
@@ -361,7 +370,7 @@ impl VulkanBackend {
             )
         }
         .map_err(|e| format!("create Vulkan pipeline layout: {e}"))?;
-        let custom_bindings = [
+        let mut custom_bindings = vec![
             vk::DescriptorSetLayoutBinding::default()
                 .binding(0)
                 .descriptor_count(1)
@@ -371,12 +380,14 @@ impl VulkanBackend {
             sampled_binding(2),
             sampled_binding(3),
             sampled_binding(4),
+        ];
+        custom_bindings.extend((0..=MAX_EXPLICIT_SAMPLERS).map(|slot| {
             vk::DescriptorSetLayoutBinding::default()
-                .binding(5)
+                .binding(DEFAULT_SAMPLER_BINDING + slot)
                 .descriptor_count(1)
                 .descriptor_type(vk::DescriptorType::SAMPLER)
-                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
-        ];
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+        }));
         let custom_descriptor_layout = unsafe {
             device.create_descriptor_set_layout(
                 &vk::DescriptorSetLayoutCreateInfo::default().bindings(&custom_bindings),
@@ -472,6 +483,7 @@ impl VulkanBackend {
             custom_pipeline_layout,
             sampler,
             nearest_sampler,
+            runtime_samplers: HashMap::new(),
             shaders,
             render_passes,
             pipelines: HashMap::new(),
@@ -484,6 +496,8 @@ impl VulkanBackend {
             scene_size: Extent2D::new(width, height),
             output_size: Extent2D::new(width, height),
             post_process: PostProcessPipeline::default(),
+            antialias_target: None,
+            antialias_ready: false,
             active: None,
             textures: HashMap::new(),
             names: HashMap::new(),
@@ -618,6 +632,7 @@ impl VulkanBackend {
         )?;
         let old = std::mem::replace(&mut self.main, new);
         self.destroy_private(old);
+        self.clear_antialias_target();
         self.clear_private_caches();
         self.last_overlay = None;
         Ok(())
@@ -625,7 +640,10 @@ impl VulkanBackend {
 
     fn shader_kind(&self, effect: Option<&ShaderEffect>) -> ShaderKind {
         match effect.map(|effect| effect.name.as_str()) {
-            Some(crate::shader::SPRITE_NEAREST_SHADER) => ShaderKind::Sprite,
+            Some(crate::shader::SPRITE_NEAREST_SHADER | crate::shader::SPRITE_RESAMPLE_SHADER) => {
+                ShaderKind::Sprite
+            }
+            Some(crate::shader::PRESENT_ANTIALIAS_SHADER) => ShaderKind::PresentAntialias,
             Some(crate::shader::ALPHA_MASK_SHADER) => ShaderKind::AlphaMask,
             Some(crate::shader::GROUP_COMPOSITE_SHADER) => ShaderKind::GroupComposite,
             Some(crate::shader::RULE_TRANS_SHADER) => ShaderKind::RuleTransition,
@@ -675,6 +693,38 @@ fn create_sampler(device: &Device, filter: vk::Filter) -> Result<vk::Sampler, St
         )
     }
     .map_err(|e| format!("create Vulkan sampler: {e}"))
+}
+
+fn create_runtime_sampler(device: &Device, state: ShaderSampler) -> Result<vk::Sampler, String> {
+    let filter = |filter| match filter {
+        ShaderFilter::Point => vk::Filter::NEAREST,
+        ShaderFilter::Linear => vk::Filter::LINEAR,
+    };
+    let address = |address| match address {
+        ShaderAddress::Clamp => vk::SamplerAddressMode::CLAMP_TO_EDGE,
+        ShaderAddress::Wrap => vk::SamplerAddressMode::REPEAT,
+        ShaderAddress::Mirror => vk::SamplerAddressMode::MIRRORED_REPEAT,
+        ShaderAddress::Border => vk::SamplerAddressMode::CLAMP_TO_BORDER,
+    };
+    let info = vk::SamplerCreateInfo::default()
+        .mag_filter(filter(state.mag))
+        .min_filter(filter(state.min))
+        .address_mode_u(address(state.address_u))
+        .address_mode_v(address(state.address_v))
+        .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+        .border_color(vk::BorderColor::FLOAT_TRANSPARENT_BLACK)
+        .mipmap_mode(match state.mip {
+            Some(ShaderFilter::Linear) => vk::SamplerMipmapMode::LINEAR,
+            _ => vk::SamplerMipmapMode::NEAREST,
+        })
+        // A positive clamp preserves minification filtering at mip level zero.
+        .max_lod(if state.mip.is_some() {
+            vk::LOD_CLAMP_NONE
+        } else {
+            0.25
+        });
+    unsafe { device.create_sampler(&info, None) }
+        .map_err(|error| format!("create Vulkan runtime sampler: {error}"))
 }
 
 fn select_physical_device(instance: &Instance) -> Result<(vk::PhysicalDevice, u32), String> {
@@ -733,6 +783,13 @@ fn create_shaders(device: &Device) -> Result<ShaderModules, String> {
         sprite: module(
             device,
             include_bytes!(concat!(env!("OUT_DIR"), "/vulkan_sprite.frag.spv")),
+        )?,
+        present_antialias: module(
+            device,
+            include_bytes!(concat!(
+                env!("OUT_DIR"),
+                "/vulkan_present_antialias.frag.spv"
+            )),
         )?,
         alpha_mask: module(
             device,
@@ -1943,11 +2000,11 @@ impl GpuBackend for VulkanBackend {
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLED_IMAGE,
-                descriptor_count: MAX_DRAW_SETS * 3,
+                descriptor_count: MAX_DRAW_SETS * 4,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLER,
-                descriptor_count: MAX_DRAW_SETS,
+                descriptor_count: MAX_DRAW_SETS * (1 + MAX_EXPLICIT_SAMPLERS),
             },
         ];
         let descriptors = unsafe {
@@ -1990,21 +2047,29 @@ impl GpuBackend for VulkanBackend {
         self.clear_current(target, color, None);
     }
     fn end_frame(&mut self) {
-        self.end_open_pass();
-        let Some(mut a) = self.active.take() else {
+        let Some((target, view)) = self.active.as_ref().map(|frame| (frame.target, frame.view))
+        else {
             return;
         };
-        self.scratch_capacity = self
-            .scratch_capacity
-            .max(a.scratch.cursor.next_power_of_two());
-        barrier(
-            &self.device,
-            a.command,
-            a.view.image,
+        self.image_barrier(
+            view.image,
             vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
         );
-        self.set_target_layout(a.target, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        self.set_target_layout(target, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        if target == FrameTarget::Main {
+            self.antialias_ready = false;
+            if self.swapchain.is_some() {
+                match self.render_antialias_target() {
+                    Ok(()) => self.antialias_ready = true,
+                    Err(error) => log::warn!("Vulkan presentation antialias pass failed: {error}"),
+                }
+            }
+        }
+        let mut a = self.active.take().expect("frame is still active");
+        self.scratch_capacity = self
+            .scratch_capacity
+            .max(a.scratch.cursor.next_power_of_two());
         if let Err(error) = unsafe { self.device.end_command_buffer(a.command) } {
             self.fail("ending frame command buffer", error);
             self.discard_active(a);
@@ -2188,6 +2253,7 @@ impl GpuBackend for VulkanBackend {
     }
     fn clear_native_surface(&mut self) {
         self.destroy_swapchain();
+        self.clear_antialias_target();
         self.output_size = self.scene_size;
         let extent = self
             .post_process
@@ -2211,6 +2277,15 @@ impl GpuBackend for VulkanBackend {
         source: &[u8],
     ) -> Result<ShaderId, ShaderCompileError> {
         let compiled = ShaderCompiler::compile_hlsl(name, source)?;
+        for &state in compiled.samplers.values() {
+            if let std::collections::hash_map::Entry::Vacant(entry) =
+                self.runtime_samplers.entry(state)
+            {
+                let sampler = create_runtime_sampler(&self.device, state)
+                    .map_err(|error| ShaderCompileError::new(name, error))?;
+                entry.insert(sampler);
+            }
+        }
         let module = create_shader_module(&self.device, &compiled.spirv)
             .map_err(|error| ShaderCompileError::new(name, error))?;
         let shader = VulkanShader { module, compiled };
@@ -2920,6 +2995,31 @@ impl VulkanBackend {
             .image_view(self.transparent.view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
         let sam = [vk::DescriptorImageInfo::default().sampler(sampler)];
+        let runtime_samplers = if let ShaderKind::Custom(id) = shader {
+            let compiled = &self
+                .runtime_shaders
+                .get(id)
+                .ok_or("missing runtime shader")?
+                .compiled;
+            compiled
+                .reflection
+                .resources
+                .iter()
+                .filter(|resource| resource.kind == ShaderResourceKind::Sampler)
+                .map(|resource| {
+                    let handle = compiled
+                        .samplers
+                        .get(&resource.binding)
+                        .map_or(sampler, |state| self.runtime_samplers[state]);
+                    (
+                        resource.binding,
+                        [vk::DescriptorImageInfo::default().sampler(handle)],
+                    )
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         let mut writes = vec![
             vk::WriteDescriptorSet::default()
                 .dst_set(set)
@@ -2950,13 +3050,13 @@ impl VulkanBackend {
                     .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                     .image_info(&back),
             );
-            writes.push(
+            writes.extend(runtime_samplers.iter().map(|(binding, info)| {
                 vk::WriteDescriptorSet::default()
                     .dst_set(set)
-                    .dst_binding(5)
+                    .dst_binding(*binding)
                     .descriptor_type(vk::DescriptorType::SAMPLER)
-                    .image_info(&sam),
-            );
+                    .image_info(info)
+            }));
         } else {
             writes.push(
                 vk::WriteDescriptorSet::default()
@@ -3053,6 +3153,10 @@ impl VulkanBackend {
             ShaderKind::Sprite => (
                 self.shaders.sprite,
                 CString::new("sprite_fragment").unwrap(),
+            ),
+            ShaderKind::PresentAntialias => (
+                self.shaders.present_antialias,
+                CString::new("present_antialias_fragment").unwrap(),
             ),
             ShaderKind::AlphaMask => (
                 self.shaders.alpha_mask,
@@ -3393,6 +3497,75 @@ impl VulkanBackend {
             }
         }
     }
+    fn clear_antialias_target(&mut self) {
+        self.antialias_ready = false;
+        if let Some(target) = self.antialias_target.take() {
+            self.destroy_private(target);
+        }
+    }
+
+    fn render_antialias_target(&mut self) -> Result<(), String> {
+        let source_size = self.main.image.desc.extent;
+        if self.antialias_target.is_none() {
+            self.antialias_target = Some(create_private_target(
+                &self.device,
+                &self.memory,
+                self.main.pass,
+                source_size,
+                TextureFormat::Rgba8Unorm,
+            )?);
+        }
+        let target = self.antialias_target.as_ref().unwrap();
+        let view = private_view(target);
+        self.image_barrier(
+            view.image,
+            target.image.layout,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        );
+        let command = DrawCommand {
+            texture: TextureId(0),
+            size: TextureInfo {
+                width: source_size.width,
+                height: source_size.height,
+            },
+            transform: glam::Affine2::IDENTITY,
+            opacity: 1.0,
+            blend: BlendMode::Alpha,
+            color: ColorFilter::default(),
+            clip: ClipRect {
+                uv_offset: [0.0; 2],
+                uv_scale: [1.0; 2],
+                quad_size: [self.scene_size.width as f32, self.scene_size.height as f32],
+            },
+            clip_bounds: None,
+            shader: Some(ShaderEffect {
+                name: crate::shader::PRESENT_ANTIALIAS_SHADER.into(),
+                uniforms: Default::default(),
+                mask_texture: None,
+                user_texture: None,
+            }),
+            mesh: None,
+            stencil: None,
+            native_emote: None,
+        };
+        let result = self.encode_draw(
+            view,
+            &command,
+            None,
+            Some(self.main.image.view),
+            None,
+            Some(PipelineBlend::Replace),
+        );
+        self.image_barrier(
+            view.image,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        );
+        self.antialias_target.as_mut().unwrap().image.layout =
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+        result
+    }
+
     fn present_impl(&mut self) -> Result<(), String> {
         self.check_operational()?;
         if self.active.is_some() {
@@ -3436,12 +3609,17 @@ impl VulkanBackend {
             )
         }
         .map_err(|e| format!("begin present command: {e}"))?;
+        let source = self
+            .antialias_target
+            .as_ref()
+            .filter(|_| self.antialias_ready)
+            .map_or(&self.main.image, |target| &target.image);
         let old = s.layouts[index as usize];
         barrier(
             &self.device,
             frame.command,
-            self.main.image.raw,
-            self.main.image.layout,
+            source.raw,
+            source.layout,
             vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
         );
         barrier(
@@ -3451,7 +3629,7 @@ impl VulkanBackend {
             old,
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
         );
-        let src = self.main.image.desc.extent;
+        let src = source.desc.extent;
         let blit = [vk::ImageBlit::default()
             .src_subresource(layers())
             .src_offsets([
@@ -3474,7 +3652,7 @@ impl VulkanBackend {
         unsafe {
             self.device.cmd_blit_image(
                 frame.command,
-                self.main.image.raw,
+                source.raw,
                 vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                 s.images[index as usize],
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
@@ -3485,9 +3663,9 @@ impl VulkanBackend {
         barrier(
             &self.device,
             frame.command,
-            self.main.image.raw,
+            source.raw,
             vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-            self.main.image.layout,
+            source.layout,
         );
         barrier(
             &self.device,
@@ -3550,6 +3728,7 @@ impl Drop for VulkanBackend {
     fn drop(&mut self) {
         let _ = unsafe { self.device.device_wait_idle() };
         self.destroy_swapchain();
+        self.clear_antialias_target();
         if let Some(active) = self.active.take() {
             self.discard_active(active);
         }
@@ -3618,11 +3797,16 @@ impl Drop for VulkanBackend {
             self.device.destroy_shader_module(self.shaders.vertex, None);
             self.device.destroy_shader_module(self.shaders.sprite, None);
             self.device
+                .destroy_shader_module(self.shaders.present_antialias, None);
+            self.device
                 .destroy_shader_module(self.shaders.alpha_mask, None);
             self.device.destroy_shader_module(self.shaders.group, None);
             self.device.destroy_shader_module(self.shaders.rule, None);
             self.device.destroy_sampler(self.sampler, None);
             self.device.destroy_sampler(self.nearest_sampler, None);
+            for sampler in self.runtime_samplers.values() {
+                self.device.destroy_sampler(*sampler, None);
+            }
             self.device
                 .destroy_pipeline_layout(self.pipeline_layout, None);
             self.device
@@ -3771,6 +3955,7 @@ fn sprite_uniforms(c: &DrawCommand) -> SpriteUniforms {
         emote_color_br: colors[3],
         emote_blend_mode: [m.map(|x| x.blend_mode as f32).unwrap_or(0.), 0., 0., 0.],
         emote_clip_rect: m.map(|x| x.clip_rect).unwrap_or([0., 0., 1., 1.]),
+        sample_rect: crate::shader::sprite_sample_rect(c),
         emote_wipe: m
             .map(|x| [x.wipe[0], x.wipe[1], x.wipe[2], 0.])
             .unwrap_or([0.; 4]),
@@ -3889,6 +4074,19 @@ fn blend_state(b: PipelineBlend) -> vk::PipelineColorBlendAttachmentState {
             vk::BlendFactor::DST_COLOR,
             vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
         ),
+        PipelineBlend::Draw(mode @ (BlendMode::Opaque | BlendMode::Product
+            | BlendMode::DestinationSquared | BlendMode::Minimum | BlendMode::Maximum
+            | BlendMode::Subtract)) => {
+            let (op, src, dst) = match mode {
+                BlendMode::Opaque => (vk::BlendOp::ADD, vk::BlendFactor::ONE, vk::BlendFactor::ZERO),
+                BlendMode::Product => (vk::BlendOp::ADD, vk::BlendFactor::DST_COLOR, vk::BlendFactor::ZERO),
+                BlendMode::DestinationSquared => (vk::BlendOp::ADD, vk::BlendFactor::ZERO, vk::BlendFactor::DST_COLOR),
+                BlendMode::Minimum => (vk::BlendOp::MIN, vk::BlendFactor::ONE, vk::BlendFactor::ONE),
+                BlendMode::Maximum => (vk::BlendOp::MAX, vk::BlendFactor::ONE, vk::BlendFactor::ONE),
+                _ => (vk::BlendOp::REVERSE_SUBTRACT, vk::BlendFactor::ONE, vk::BlendFactor::ONE),
+            };
+            native_factors(x, op, src, dst)
+        }
         PipelineBlend::Draw(BlendMode::NativeScreen) => native_factors(
             x,
             vk::BlendOp::ADD,
@@ -4057,9 +4255,9 @@ mod tests {
     #[test]
     fn uniform_block_matches_wgsl_layout() {
         assert_eq!(std::mem::size_of::<VertexUniforms>(), 96);
-        assert_eq!(std::mem::size_of::<SpriteUniforms>(), 160);
+        assert_eq!(std::mem::size_of::<SpriteUniforms>(), 176);
         assert_eq!(std::mem::size_of::<EffectUniforms>(), 48);
-        assert_eq!(std::mem::size_of::<UniformBlock>(), 304);
+        assert_eq!(std::mem::size_of::<UniformBlock>(), 320);
     }
 
     #[test]

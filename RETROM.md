@@ -1,6 +1,6 @@
 # Retrom Artemis Core Fork
 
-This fork tracks `Alphaly2K/art3m1s-core` (`host-abi-v2`) and packages the Artemis Engine WebAssembly core for `@xxxsen/retrom-runtime` under the `artemis-host-v1` adapter ABI.
+This fork tracks `Alphaly2K/art3m1s-core` at `9c5670d45e993f4633a33132adb633cc5e1e4d3e` (`host-abi-v2`) and packages the Artemis Engine WebAssembly core for `@xxxsen/retrom-runtime` under the `artemis-host-v1` adapter ABI.
 
 ## Design
 

@@ -178,6 +178,15 @@ pub trait GpuBackend: TextureProvider {
     }
 
     fn render(&mut self, frame: &DrawList) -> RenderRegion;
+
+    fn render_projected(
+        &mut self,
+        _triangles: &[crate::host::ProjectedTriangle],
+        _presentation: bool,
+    ) -> Result<RenderRegion, String> {
+        Err("projected triangles are unsupported by this GPU backend".into())
+    }
+
     /// Draw a complete scene over the specified background in the active target.
     fn render_with_clear_color(&mut self, frame: &DrawList, color: [f32; 4]) -> RenderRegion {
         self.clear(color);
@@ -254,6 +263,8 @@ pub trait GpuBackend: TextureProvider {
 
     fn set_native_surface(&mut self, surface: NativeSurface) -> Result<(), String>;
     fn clear_native_surface(&mut self);
+    /// Presents the scene. Backends may expand the logical damage rectangle
+    /// for filters that sample neighboring pixels.
     fn present(&mut self, damage: Option<[f32; 4]>) -> Result<(), String>;
 
     fn register_hlsl_shader(

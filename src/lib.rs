@@ -17,19 +17,11 @@ legacy_exports!(compositor, host, render_pipeline, save, text);
 
 #[cfg(not(feature = "legacy"))]
 pub use host::api;
+mod artemis_emote;
 #[cfg(feature = "legacy")]
 pub mod audio;
 #[cfg(feature = "legacy")]
 pub mod backend;
-mod emote_playback;
-#[cfg(all(
-    feature = "katze-model-host",
-    any(
-        all(feature = "metal-backend", any(target_os = "macos", target_os = "ios")),
-        all(feature = "vulkan-backend", any(target_os = "linux", target_os = "windows", target_os = "android")),
-    )
-))]
-mod katze_model_host;
 #[cfg(feature = "legacy")]
 pub mod ffi;
 #[cfg(any(
@@ -80,3 +72,15 @@ pub use art3m1s_media as media;
 pub use asb_interpreter as script;
 #[cfg(feature = "legacy")]
 pub use pfs_upk as archive;
+
+#[cfg(feature = "rfvp-host-v2")]
+#[unsafe(no_mangle)]
+/// # Safety
+/// `out` must point to writable, aligned storage for an API table pointer.
+pub unsafe extern "C" fn art3m1s_rfvp_get_api_v2(
+    major: u32,
+    min_size: u32,
+    out: *mut *const art3m1s_rfvp::ffi_v2::Api,
+) -> i32 {
+    unsafe { art3m1s_rfvp::ffi_v2::get_api(major, min_size, out) }
+}
