@@ -29,6 +29,7 @@ pub enum CompositorEvent<'a> {
         delete: bool,
         handler_file: Option<&'a str>,
         handler_label: Option<&'a str>,
+        handler_call: bool,
         handler_handler: Option<&'a str>,
         extra_params: &'a HashMap<String, String>,
     },
@@ -110,6 +111,7 @@ impl<'a> CompositorEvent<'a> {
                 delete,
                 handler_file,
                 handler_label,
+                handler_call,
                 handler_handler,
                 extra_params,
             } => Some(Self::LayerTween {
@@ -127,6 +129,7 @@ impl<'a> CompositorEvent<'a> {
                 delete: *delete,
                 handler_file: handler_file.as_deref(),
                 handler_label: handler_label.as_deref(),
+                handler_call: *handler_call,
                 handler_handler: handler_handler.as_deref(),
                 extra_params,
             }),

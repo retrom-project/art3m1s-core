@@ -100,6 +100,38 @@ pub(super) struct AudioRestore {
 }
 
 impl Audio {
+    pub(super) fn sound_info_snapshot(&self) -> asb_interpreter::tags::var_handler::SoundInfoSnapshot {
+        use asb_interpreter::tags::var_handler::{SoundChannelInfo, SoundInfoSnapshot};
+        let mut snapshot = SoundInfoSnapshot::default();
+        for (channel, track) in &self.active {
+            let playing = !track.terminal_received;
+            let (gain, pan) = track
+                .snapshot
+                .as_ref()
+                .map(|saved| (i64::from(saved.gain), i64::from(saved.pan)))
+                .unwrap_or((1000, 0));
+            match channel {
+                Channel::Bgm => {
+                    snapshot.bgm = Some(SoundChannelInfo {
+                        id: "bgm".to_owned(),
+                        playing,
+                        gain,
+                        pan,
+                    });
+                }
+                Channel::Se(id) | Channel::Voice(id) => {
+                    snapshot.se.push(SoundChannelInfo {
+                        id: id.clone(),
+                        playing,
+                        gain,
+                        pan,
+                    });
+                }
+            }
+        }
+        snapshot
+    }
+
     pub(super) fn snapshot(&self) -> AudioSnapshot {
         let mut snapshot = AudioSnapshot::default();
         for (channel, track) in &self.active {
@@ -318,6 +350,7 @@ impl ScriptIoSession {
             }
             self.audio.sync_system_gains(&vars, &mut self.transport)?;
         }
+        scene.set_sound_info(self.audio.sound_info_snapshot());
         scene.flush_lua_volumes(&mut self.transport)
     }
 
@@ -519,6 +552,9 @@ impl ScriptIoSession {
                 self.audio.finish_handlers.remove(id);
             }
             _ => return Ok(false),
+        }
+        if let Some(scene) = &self.scene {
+            scene.set_sound_info(self.audio.sound_info_snapshot());
         }
         self.resume_scenario()?;
         Ok(true)

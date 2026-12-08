@@ -17,13 +17,14 @@ impl TagHandler for PrintHandler {
             // emitted by `tagFilters.print`) displays no text.
             return Ok(TagResult::Continue);
         };
-        let content = if ctx
-            .instruction
-            .has(crate::lua_engine::LITERAL_TAG_PARAMS_KEY)
+        let content = if ctx.params_resolved
+            || ctx
+                .instruction
+                .has(crate::lua_engine::LITERAL_TAG_PARAMS_KEY)
         {
             data.to_string()
         } else {
-            ctx.evaluator().resolve_param_str(data)?
+            ctx.resolve_value_str(data)?
         };
         if content.is_empty() {
             return Ok(TagResult::Continue);
@@ -71,8 +72,8 @@ impl TagHandler for FontHandler {
     fn execute(&self, ctx: &mut ExecutionContext<'_>) -> Result<TagResult> {
         let mut settings = HashMap::new();
         for (key, value) in &ctx.instruction.params {
-            let resolved = ctx.evaluator().resolve_param(value)?;
-            settings.insert(key.clone(), resolved.as_string());
+            let resolved = ctx.resolve_value_str(value)?;
+            settings.insert(key.clone(), resolved);
         }
         Ok(TagResult::Emit(Event::FontSettings(settings)))
     }
@@ -94,8 +95,8 @@ impl TagHandler for FontDefaultHandler {
     fn execute(&self, ctx: &mut ExecutionContext<'_>) -> Result<TagResult> {
         let mut settings = HashMap::new();
         for (key, value) in &ctx.instruction.params {
-            let resolved = ctx.evaluator().resolve_param(value)?;
-            settings.insert(key.clone(), resolved.as_string());
+            let resolved = ctx.resolve_value_str(value)?;
+            settings.insert(key.clone(), resolved);
         }
         Ok(TagResult::Emit(Event::FontDefault(settings)))
     }
@@ -272,8 +273,8 @@ impl TagHandler for ScetweenHandler {
     fn execute(&self, ctx: &mut ExecutionContext<'_>) -> Result<TagResult> {
         let mut params = HashMap::new();
         for (key, value) in &ctx.instruction.params {
-            let resolved = ctx.evaluator().resolve_param(value)?;
-            params.insert(key.clone(), resolved.as_string());
+            let resolved = ctx.resolve_value_str(value)?;
+            params.insert(key.clone(), resolved);
         }
         Ok(TagResult::Emit(Event::TextAnimation(params)))
     }
@@ -555,6 +556,7 @@ mod tests {
             current_line: 0,
             instruction: &instruction,
             get_script: &get_script,
+            params_resolved: false,
         };
         handler.execute(&mut ctx).unwrap()
     }

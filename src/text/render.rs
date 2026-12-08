@@ -1148,6 +1148,11 @@ pub trait TextRenderer {
         None
     }
 
+    /// 当前消息层的缩进嵌套层数（供 var system=get_message_layer_indent_nest）。
+    fn active_layer_indent_nest(&self) -> usize {
+        0
+    }
+
     /// 获取字形绘制命令，按层 ID 分组。
     ///
     /// 逐字显示模式下，只返回 `reveal_index` 之前（含）的字形；

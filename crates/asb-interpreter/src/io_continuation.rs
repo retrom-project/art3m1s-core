@@ -271,10 +271,8 @@ pub fn install(interpreter: &Interpreter) -> Result<()> {
             if resolved == Some(true) {
                 return Ok(path);
             }
-            crate::ExpressionEvaluator::new(&path_variables.lock().unwrap())
-                .resolve_param(&path)
-                .map(|value| value.as_string())
-                .map_err(mlua::Error::external)
+            Ok(crate::ExpressionEvaluator::new(&path_variables.lock().unwrap())
+                .resolve_tag_param(&path))
         })?,
     )?;
     helpers.set(

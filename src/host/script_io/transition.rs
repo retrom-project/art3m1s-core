@@ -71,6 +71,7 @@ impl ScriptIoSession {
             .saturating_mul(1_000_000);
         self.transition = if self.transitions_enabled
             && self.scene.is_some()
+            && !self.debug_skip_active()
             && matches!(trans_type, 1 | 2)
             && duration_ns != 0
         {
@@ -118,12 +119,13 @@ impl ScriptIoSession {
             let advance = self.scene.as_ref().is_some_and(|scene| {
                 scene.with_input(|input| self.control.wants_advance(input, frame))
             });
-            let skip = frame.id != transition.started.id
-                && match transition.input.unwrap_or(0) {
-                    0 => false,
-                    2 => self.control.skipping(),
-                    _ => self.control.skipping() || advance,
-                };
+            let skip = self.debug_skip_active()
+                || (frame.id != transition.started.id
+                    && match transition.input.unwrap_or(0) {
+                        0 => false,
+                        2 => self.control.skipping(),
+                        _ => self.control.skipping() || advance,
+                    });
             if !skip
                 && frame.monotonic_ns - transition.started.monotonic_ns < transition.duration_ns
             {

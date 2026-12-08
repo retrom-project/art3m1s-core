@@ -80,6 +80,7 @@ struct PendingSetTween {
     delete: bool,
     handler_file: Option<String>,
     handler_label: Option<String>,
+    handler_call: bool,
     handler_handler: Option<String>,
     extra_params: HashMap<String, String>,
 }
@@ -593,6 +594,7 @@ impl Compositor {
                 delete,
                 handler_file,
                 handler_label,
+                handler_call,
                 handler_handler,
                 extra_params,
             } => {
@@ -613,6 +615,7 @@ impl Compositor {
                         delete,
                         handler_file: handler_file.map(str::to_string),
                         handler_label: handler_label.map(str::to_string),
+                        handler_call,
                         handler_handler: handler_handler.map(str::to_string),
                         extra_params: extra_params.clone(),
                     });
@@ -636,6 +639,7 @@ impl Compositor {
                         delete,
                         handler_file,
                         handler_label,
+                        handler_call,
                         handler_handler,
                         extra_params,
                         set_id: None,
@@ -682,6 +686,7 @@ impl Compositor {
                             delete: item.delete,
                             handler_file: item.handler_file.as_deref(),
                             handler_label: item.handler_label.as_deref(),
+                            handler_call: item.handler_call,
                             handler_handler: item.handler_handler.as_deref(),
                             extra_params: &item.extra_params,
                             set_id: Some(set_id),
@@ -1130,6 +1135,7 @@ mod tests {
             delete: false,
             handler_file: None,
             handler_label: None,
+            handler_call: false,
             handler_handler: None,
             extra_params: HashMap::new(),
         });
@@ -1171,6 +1177,7 @@ mod tests {
             delete: false,
             handler_file: None,
             handler_label: None,
+            handler_call: false,
             handler_handler: None,
             extra_params: HashMap::new(),
         });
@@ -1701,6 +1708,7 @@ mod tests {
             delete: false,
             handler_file: None,
             handler_label: None,
+            handler_call: false,
             handler_handler: None,
             extra_params: HashMap::new(),
         }
@@ -2025,6 +2033,7 @@ mod tests {
             delete: false,
             handler_file: None,
             handler_label: None,
+            handler_call: false,
             handler_handler: None,
             extra_params: HashMap::new(),
         });
@@ -2052,6 +2061,7 @@ mod tests {
             delete: false,
             handler_file: None,
             handler_label: None,
+            handler_call: false,
             handler_handler: Some("calllua".into()),
             extra_params: HashMap::from([("function".into(), "config_sampletext".into())]),
         });
@@ -2064,5 +2074,64 @@ mod tests {
             handlers[0].extra_params.get("function").map(String::as_str),
             Some("config_sampletext")
         );
+    }
+
+    #[test]
+    fn lytween_handler_call_propagates_to_completion_event() {
+        let mut c = Compositor::new();
+        c.apply_event(&create("1", "white"));
+        c.apply_event(&Event::LayerTween {
+            id: "1".into(),
+            param: "alpha".into(),
+            from: Some("0".into()),
+            to: Some("255".into()),
+            ease: None,
+            time: Some(100),
+            delay: None,
+            loop_count: None,
+            yoyo: None,
+            loop_delay: None,
+            sync: false,
+            delete: false,
+            handler_file: Some("ui.iet".into()),
+            handler_label: Some("after_fade".into()),
+            handler_call: true,
+            handler_handler: None,
+            extra_params: HashMap::new(),
+        });
+        c.advance(100);
+        let handlers = c.poll_tween_events();
+        assert_eq!(handlers.len(), 1);
+        assert!(handlers[0].call);
+        assert_eq!(handlers[0].file.as_deref(), Some("ui.iet"));
+        assert_eq!(handlers[0].label.as_deref(), Some("after_fade"));
+
+        // Also preserve `call` when queued inside a `[tweenset]`.
+        c.apply_event(&Event::TweenSetStart);
+        c.apply_event(&Event::LayerTween {
+            id: "1".into(),
+            param: "left".into(),
+            from: Some("0".into()),
+            to: Some("50".into()),
+            ease: None,
+            time: Some(100),
+            delay: None,
+            loop_count: None,
+            yoyo: None,
+            loop_delay: None,
+            sync: false,
+            delete: false,
+            handler_file: None,
+            handler_label: Some("set_done".into()),
+            handler_call: true,
+            handler_handler: None,
+            extra_params: HashMap::new(),
+        });
+        c.apply_event(&Event::TweenSetEnd);
+        c.advance(100);
+        let set_handlers = c.poll_tween_events();
+        assert_eq!(set_handlers.len(), 1);
+        assert!(set_handlers[0].call);
+        assert_eq!(set_handlers[0].label.as_deref(), Some("set_done"));
     }
 }

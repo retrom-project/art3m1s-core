@@ -39,8 +39,9 @@ fn evaluate_estimate(ctx: &ExecutionContext<'_>) -> Result<bool> {
     // 文档规定只有带 `$` 的参数值才是表达式；不带 `$` 时 estimate
     // 按数值参数转换。原引擎会读取开头的数值（例如 `1 == 2` 得到 1），
     // 没有数值的变量/字符串则得到 0，而不是按非空字符串判真。
-    let value = if condition.starts_with('$') {
-        ctx.evaluator().resolve_param(condition)?
+    let value = if !ctx.params_resolved && condition.starts_with('$') {
+        let evaluated = ctx.evaluator().resolve_tag_param(condition);
+        crate::variable::Value::Float(parse_bare_estimate_number(&evaluated))
     } else {
         crate::variable::Value::Float(parse_bare_estimate_number(condition))
     };

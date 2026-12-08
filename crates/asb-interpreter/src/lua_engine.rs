@@ -699,15 +699,31 @@ impl UserData for EngineApi {
                 if tag_name == "var" {
                     if let Some(vars) = &ctx.variables {
                         let mut store = vars.lock().unwrap();
+                        let raw_data_is_expr =
+                            params.get("data").is_some_and(|v| v.starts_with('$'));
+                        let resolved_params = {
+                            let eval = crate::expression::ExpressionEvaluator::new(&store);
+                            let mut resolved = HashMap::with_capacity(params.len());
+                            for (key, value) in &params {
+                                resolved.insert(key.clone(), eval.resolve_tag_param(value));
+                            }
+                            resolved
+                        };
                         // 需要宿主回调的 system 查询（get_layer_info / get_font /
                         // fullscreen / minimize）在此拦截；未命中则落回通用 var 处理。
-                        let handled =
-                            apply_system_var_query(ctx.callbacks.as_ref(), &params, &mut store)
-                                .unwrap_or(false);
+                        let handled = apply_system_var_query(
+                            ctx.callbacks.as_ref(),
+                            &resolved_params,
+                            &mut store,
+                        )
+                        .unwrap_or(false);
 
                         if !handled
-                            && let Err(e) =
-                                crate::tags::var_handler::apply_var_tag(&params, &mut store)
+                            && let Err(e) = crate::tags::var_handler::apply_var_tag_resolved(
+                                &resolved_params,
+                                raw_data_is_expr,
+                                &mut store,
+                            )
                         {
                             return Err(mlua::Error::external(format!("var 标签执行失败: {e}")));
                         }
@@ -954,6 +970,13 @@ impl UserData for EngineApi {
                             handlers.insert(ks, vs);
                         }
                     }
+                }
+                // In native engine dispatch, `onClickWait` and `onClickWaitIn`
+                // share the same click-wait-entry handler slot.
+                if let Some(click_wait) = handlers.get("onClickWait").cloned() {
+                    handlers
+                        .entry("onClickWaitIn".to_string())
+                        .or_insert(click_wait);
                 }
                 let mut ctx = this.ctx.lock().unwrap();
                 ctx.callbacks.set_event_handler(handlers.clone());
@@ -1502,13 +1525,60 @@ impl UserData for EngineApi {
             Ok(())
         });
 
-        // e:debugSkip{index=...}
+        // e:debugSkip{index=..., line=..., label=...}
         methods.add_method("debugSkip", |_lua, this, t: mlua::Table| {
-            let index: i64 = t.get("index").unwrap_or(0);
+            let index: i64 = t
+                .get::<Option<i64>>("index")
+                .ok()
+                .flatten()
+                .or_else(|| t.get::<Option<i64>>("line").ok().flatten())
+                .unwrap_or_else(|| {
+                    if t.get::<Option<String>>("label")
+                        .ok()
+                        .flatten()
+                        .is_some_and(|s| !s.is_empty())
+                    {
+                        1
+                    } else {
+                        0
+                    }
+                });
             let ctx = this.ctx.lock().unwrap();
             ctx.callbacks.debug_skip(index);
             Ok(())
         });
+
+        // e:initNis(sharpness) -> bool | nil
+        // Native behavior: validates numeric sharpness argument (non-number logs
+        // an error and returns nil); returns false on D3D11 NIS init success and
+        // true when NIS cannot be initialized / is unavailable.
+        methods.add_method("initNis", |_lua, this, arg: mlua::Value| match arg {
+            mlua::Value::Integer(_) | mlua::Value::Number(_) => Ok(mlua::Value::Boolean(true)),
+            _ => {
+                let ctx = this.ctx.lock().unwrap();
+                ctx.callbacks
+                    .debug(1, "initNis requires a numeric sharpness argument", false);
+                Ok(mlua::Value::Nil)
+            }
+        });
+
+        // e:callOeAPI(table) -> nil
+        // Console-only API hook; on non-console platforms it validates a table
+        // argument, logs a debug message, and returns nil.
+        methods.add_method("callOeAPI", |_lua, this, arg: mlua::Value| {
+            let ctx = this.ctx.lock().unwrap();
+            if matches!(arg, mlua::Value::Table(_)) {
+                ctx.callbacks
+                    .debug(2, "callOeAPI is only supported on console platforms", false);
+            } else {
+                ctx.callbacks
+                    .debug(1, "callOeAPI requires a table argument", false);
+            }
+            Ok(mlua::Value::Nil)
+        });
+
+        // e:getEmoteVersion() -> "<version>\n<build>"
+        methods.add_method("getEmoteVersion", |_lua, _this, _: ()| Ok("3.9.0\n0"));
 
         // e:convertEncoding{from=, to=, source=} -> string
         // source 必须按字节取用：SJIS/EUC/JIS 字节串不是合法 UTF-8，

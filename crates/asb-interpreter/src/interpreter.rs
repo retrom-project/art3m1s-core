@@ -231,6 +231,7 @@ enum FilterOrigin {
 
 struct PendingLuaFilter {
     instruction: Instruction,
+    resolved_instruction: Option<Instruction>,
     origin: FilterOrigin,
     decision: Option<LuaTagFilterDecision>,
 }
@@ -610,6 +611,19 @@ impl Interpreter {
                 "s.windowsversion",
                 crate::variable::Value::String("10.0".to_string()),
             );
+            vars.set(
+                "s.windowsfeaturelevel",
+                crate::variable::Value::String("0".to_string()),
+            );
+            vars.set("s.overflowed", crate::variable::Value::Int(0));
+            vars.set(
+                "s.builddate",
+                crate::variable::Value::String("2020/01/01".to_string()),
+            );
+            vars.set("s.windowstouch", crate::variable::Value::Int(0));
+            vars.set("s.llp64", crate::variable::Value::Int(1));
+            vars.set("s.lp64", crate::variable::Value::Int(0));
+            vars.set("s.enterbuttonassign", crate::variable::Value::Int(0));
             // 舞台尺寸供 get_layer_info 等系统查询使用
             vars.set(
                 "s.screen_width",
@@ -2295,16 +2309,12 @@ impl Interpreter {
         script_name: &str,
         current_line: usize,
     ) -> Result<TagResult> {
-        // 实参先经表达式求值器解析（调用处可能写 `pos="$t.pos"`）。
-        let args = {
-            let variables = self.variables.lock().unwrap();
-            let evaluator = ExpressionEvaluator::new(&variables);
-            let mut args = HashMap::new();
-            for (key, value) in &instruction.params {
-                args.insert(key.clone(), evaluator.resolve_param_str(value)?);
+        let mut args = HashMap::with_capacity(instruction.params.len());
+        for (key, value) in &instruction.params {
+            if !key.starts_with('\u{b}') && !key.starts_with("__art3m1s_") {
+                args.insert(key.clone(), value.clone());
             }
-            args
-        };
+        }
         let compiled_file = self.compiled_macro_files.get(&instruction.tag).cloned();
         // Compiled macro parameters are local to this invocation. A nested
         // macro must not inherit optional arguments from its caller.
@@ -2358,6 +2368,27 @@ impl Interpreter {
         })
     }
 
+    fn resolve_instruction_params(&self, instruction: &Instruction) -> Instruction {
+        if instruction.has(crate::lua_engine::LITERAL_TAG_PARAMS_KEY) {
+            return instruction.clone();
+        }
+        let variables = self.variables.lock().unwrap();
+        let evaluator = ExpressionEvaluator::new(&variables);
+        let mut params = HashMap::with_capacity(instruction.params.len());
+        for (key, value) in &instruction.params {
+            if key.starts_with('\u{b}') || key.starts_with("__art3m1s_") {
+                params.insert(key.clone(), value.clone());
+            } else {
+                params.insert(key.clone(), evaluator.resolve_tag_param(value));
+            }
+        }
+        Instruction {
+            tag: instruction.tag.clone(),
+            params,
+            line: instruction.line,
+        }
+    }
+
     /// 执行单个标签
     fn execute_tag(
         &mut self,
@@ -2377,39 +2408,67 @@ impl Interpreter {
                 });
         }
         let has_builtin = self.tag_registry.contains(&instruction.tag);
+        let raw_var_data_is_expr = instruction.get("data").is_some_and(|v| v.starts_with('$'));
 
-        if apply_tag_filter {
-            // 场景脚本中的标签先经过 Artemis tag filter。filter 内通过 e:tag /
-            // e:enqueueTag 生成的低层标签属于引擎直接调用，不能再次过滤，否则
-            // tags.wait -> enqueueTag{"wait"} 会无限递归。
-            let filter_decision = self.dispatch_lua_tag_filter(instruction)?;
-            if filter_decision == LuaTagFilterDecision::Pending {
-                return Ok(TagResult::HostIoPending);
+        let resolved_instruction = if apply_tag_filter && self.io_filter.is_some() {
+            let filter = self.io_filter.as_ref().unwrap();
+            if filter.instruction.tag != instruction.tag
+                || filter.instruction.params != instruction.params
+            {
+                return Err(Error::RuntimeError {
+                    line: self.current_line,
+                    message: "resumed filter does not match its original tag".into(),
+                });
             }
-            // A pass-through filter can decorate a registered macro as well
-            // as a builtin. Only filter-only tags have no default handler.
-            if filter_decision == LuaTagFilterDecision::Consume
+            let decision = filter.decision.ok_or_else(|| Error::RuntimeError {
+                line: self.current_line,
+                message: "filter IO has not completed".into(),
+            })?;
+            let saved_resolved = self
+                .io_filter
+                .take()
+                .and_then(|pending| pending.resolved_instruction);
+            if decision == LuaTagFilterDecision::Consume
                 || (!has_builtin
                     && !self.macros.contains(&instruction.tag)
-                    && filter_decision != LuaTagFilterDecision::Missing)
+                    && decision != LuaTagFilterDecision::Missing)
             {
                 return Ok(TagResult::Continue);
             }
-        }
+            saved_resolved.unwrap_or_else(|| self.resolve_instruction_params(instruction))
+        } else {
+            let resolved_instruction = self.resolve_instruction_params(instruction);
+            if apply_tag_filter {
+                // 场景脚本中的标签先经过 Artemis tag filter。filter 内通过 e:tag /
+                // e:enqueueTag 生成的低层标签属于引擎直接调用，不能再次过滤，否则
+                // tags.wait -> enqueueTag{"wait"} 会无限递归。
+                let filter_decision = self
+                    .dispatch_lua_tag_filter_resolved(instruction, &resolved_instruction)?;
+                if filter_decision == LuaTagFilterDecision::Pending {
+                    return Ok(TagResult::HostIoPending);
+                }
+                // A pass-through filter can decorate a registered macro as well
+                // as a builtin. Only filter-only tags have no default handler.
+                if filter_decision == LuaTagFilterDecision::Consume
+                    || (!has_builtin
+                        && !self.macros.contains(&instruction.tag)
+                        && filter_decision != LuaTagFilterDecision::Missing)
+                {
+                    return Ok(TagResult::Continue);
+                }
+            }
+            resolved_instruction
+        };
 
         if self.resumable_io
-            && instruction.tag == "file"
-            && instruction.get("command") == Some("delete")
+            && resolved_instruction.tag == "file"
+            && resolved_instruction.get("command") == Some("delete")
         {
-            let path = {
-                let variables = self.variables.lock().unwrap();
-                ExpressionEvaluator::new(&variables)
-                    .resolve_param_str(instruction.get("target").unwrap_or_default())?
-            };
+            let path = resolved_instruction.get("target").unwrap_or_default();
             if path.is_empty() {
                 return Ok(TagResult::Continue);
             }
-            let mut task = crate::io_continuation::delete_save_task(&self.lua, &path)?;
+            let mut task = crate::io_continuation::delete_save_task(&self.lua, path)?;
             if task.step(None)? == crate::io_continuation::IoProgress::Waiting {
                 self.io_task = Some(task);
                 return Ok(TagResult::HostIoPending);
@@ -2420,7 +2479,7 @@ impl Interpreter {
         // calllua 会同步执行 Lua 函数，而该函数可能回调 e:var（再次锁 variables）。
         // 若在持有 variables 锁期间执行它会自锁死，故像 __lua_block 一样特判：
         // 不持 variables 锁、直接调用。CallLuaHandler 本身也未使用 ctx.variables。
-        if instruction.tag == "calllua" {
+        if resolved_instruction.tag == "calllua" {
             let raw_function_name = instruction.get("function").unwrap_or("");
             if raw_function_name.trim().is_empty() {
                 // Lua frequently builds optional callbacks with
@@ -2436,19 +2495,16 @@ impl Interpreter {
                     message: "calllua 缺少 function 参数".to_string(),
                 });
             }
-            let (function_name, extra_params) = {
-                let variables = self.variables.lock().unwrap();
-                let evaluator = ExpressionEvaluator::new(&variables);
-                let function_name = evaluator.resolve_param_str(raw_function_name)?;
-                let mut extra_params = HashMap::new();
-                for (key, value) in &instruction.params {
-                    if key != "function" {
-                        extra_params
-                            .insert(key.clone(), evaluator.resolve_param(value)?.as_string());
-                    }
+            let function_name = resolved_instruction
+                .get("function")
+                .unwrap_or("")
+                .to_string();
+            let mut extra_params = HashMap::new();
+            for (key, value) in &resolved_instruction.params {
+                if key != "function" {
+                    extra_params.insert(key.clone(), value.clone());
                 }
-                (function_name, extra_params)
-            };
+            }
             if function_name.is_empty() {
                 // Artemis uses dynamic calllua expressions as optional callbacks.
                 // An unset `$t.lua` therefore means "nothing to call", not a
@@ -2494,14 +2550,10 @@ impl Interpreter {
         // [macroadd]/[macrodel]：宏定义文件的注册与反注册在解释器内完成
         // （宏表只存在于解释器，宿主没有这份数据）。文件读取失败时仅记日志，
         // 不中断脚本——实机上宏文件缺失常见于可选补丁包。
-        if instruction.tag == "macroadd" || instruction.tag == "macrodel" {
-            let file = {
-                let variables = self.variables.lock().unwrap();
-                let evaluator = ExpressionEvaluator::new(&variables);
-                evaluator.resolve_param_str(instruction.get("file").unwrap_or(""))?
-            };
+        if resolved_instruction.tag == "macroadd" || resolved_instruction.tag == "macrodel" {
+            let file = resolved_instruction.get("file").unwrap_or("").to_string();
             if !file.is_empty() {
-                if instruction.tag == "macroadd" {
+                if resolved_instruction.tag == "macroadd" {
                     if self.uses_host_resources() {
                         self.request_host_resource(&file, HostResourceAction::RegisterMacros)?;
                         return Ok(TagResult::HostIoPending);
@@ -2518,72 +2570,51 @@ impl Interpreter {
             return Ok(TagResult::Continue);
         }
 
-        // `var system=get_layer_info/get_font/fullscreen/minimize`：这些查询
-        // 需要宿主回调（图层枚举 / 字体列表 / 窗口状态），在此拦截并按文档
-        // 形状写入变量；未命中（如指定 id 的图层不存在）时落回内建 stub。
-        if instruction.tag == "var"
-            && let Some(system_raw) = instruction.get("system")
-        {
-            if self.resumable_io {
-                let params = {
-                    let variables = self.variables.lock().unwrap();
-                    let evaluator = ExpressionEvaluator::new(&variables);
-                    let system = evaluator.resolve_param_str(system_raw)?;
-                    if matches!(
-                        system.as_str(),
+        // `var` 标签：先拦截需要宿主异步 IO 或宿主回调的 system 变体，
+        // 其余直接落入统一的已解析 var 处理器（保留 raw_var_data_is_expr）。
+        if resolved_instruction.tag == "var" {
+            if let Some(system) = resolved_instruction.get("system") {
+                if self.resumable_io
+                    && matches!(
+                        system,
                         "file_exist" | "file_exists" | "file_crc" | "file_update_time"
-                    ) {
-                        let mut params = HashMap::new();
-                        for (key, value) in &instruction.params {
-                            params.insert(key.clone(), evaluator.resolve_param_str(value)?);
-                        }
-                        Some(params)
-                    } else {
-                        None
-                    }
-                };
-                if let Some(params) = params {
-                    let mut task = crate::io_continuation::file_query_task(&self.lua, &params)?;
+                    )
+                {
+                    let mut task = crate::io_continuation::file_query_task(
+                        &self.lua,
+                        &resolved_instruction.params,
+                    )?;
                     if task.step(None)? == crate::io_continuation::IoProgress::Waiting {
                         self.io_task = Some(task);
                         return Ok(TagResult::HostIoPending);
                     }
                     return Ok(TagResult::Continue);
                 }
-            }
-            let resolved = {
-                let variables = self.variables.lock().unwrap();
-                let evaluator = ExpressionEvaluator::new(&variables);
-                let system = evaluator.resolve_param_str(system_raw)?;
                 if matches!(
-                    system.as_str(),
+                    system,
                     "get_layer_info" | "get_font" | "fullscreen" | "minimize"
                 ) {
-                    let mut resolved = HashMap::new();
-                    for (key, value) in &instruction.params {
-                        resolved.insert(key.clone(), evaluator.resolve_param_str(value)?);
+                    // 锁序与 e:tag var 路径一致：先 engine_ctx 后 variables。
+                    let ctx = self.engine_ctx.lock().unwrap();
+                    let mut store = self.variables.lock().unwrap();
+                    let handled = crate::lua_engine::apply_system_var_query(
+                        ctx.callbacks.as_ref(),
+                        &resolved_instruction.params,
+                        &mut store,
+                    )
+                    .unwrap_or(false);
+                    if handled {
+                        return Ok(TagResult::Continue);
                     }
-                    resolved.insert("system".to_string(), system);
-                    Some(resolved)
-                } else {
-                    None
                 }
-            };
-            if let Some(params) = resolved {
-                // 锁序与 e:tag var 路径一致：先 engine_ctx 后 variables。
-                let ctx = self.engine_ctx.lock().unwrap();
-                let mut store = self.variables.lock().unwrap();
-                let handled = crate::lua_engine::apply_system_var_query(
-                    ctx.callbacks.as_ref(),
-                    &params,
-                    &mut store,
-                )
-                .unwrap_or(false);
-                if handled {
-                    return Ok(TagResult::Continue);
-                }
-                // 未命中：释放锁后落回下方的内建 var 处理。
             }
+            let mut store = self.variables.lock().unwrap();
+            crate::tags::var_handler::apply_var_tag_resolved(
+                &resolved_instruction.params,
+                raw_var_data_is_expr,
+                &mut store,
+            )?;
+            return Ok(TagResult::Continue);
         }
 
         // [wait] 的 scenario / se / video 参数（docs/tag/script/wait.md）：
@@ -2591,52 +2622,37 @@ impl Interpreter {
         // 产出专用等待源。文档语义：
         // - 指定 scenario 或 video 时 time 被忽略；
         // - se 与 time 并用时，time 表示「从该 SE 开始播放的时刻」起算的毫秒数。
-        if instruction.tag == "wait"
-            && (instruction.has("scenario") || instruction.has("se") || instruction.has("video"))
+        if resolved_instruction.tag == "wait"
+            && (resolved_instruction.has("scenario")
+                || resolved_instruction.has("se")
+                || resolved_instruction.has("video"))
         {
-            let reason = {
-                let variables = self.variables.lock().unwrap();
-                let evaluator = ExpressionEvaluator::new(&variables);
-                let scenario = match instruction.get("scenario") {
-                    Some(raw) => evaluator.resolve_param(raw)?.as_int().unwrap_or(0) as i32,
-                    None => 0,
-                };
-                // ID 类参数保留字符串形态（层 ID 可能是 "1.80" 这类带尾零的路径）。
-                let video = match instruction.get("video") {
-                    Some(raw) => evaluator.resolve_param_str(raw)?,
-                    None => String::new(),
-                };
-                let se = match instruction.get("se") {
-                    Some(raw) => evaluator.resolve_param_str(raw)?,
-                    None => String::new(),
-                };
-                if scenario != 0 {
-                    crate::event::WaitReason::ScenarioTween { mode: scenario }
-                } else if !video.is_empty() {
-                    crate::event::WaitReason::VideoLayer { id: video }
-                } else if !se.is_empty() {
-                    let time = match instruction.get("time") {
-                        Some(raw) => {
-                            Some(evaluator.resolve_param(raw)?.as_int().unwrap_or(0) as u64)
-                        }
-                        None => None,
-                    };
-                    crate::event::WaitReason::Se { id: se, time }
-                } else {
-                    // scenario=0 且 se/video 为空串：回退为普通计时等待
-                    // （与 WaitHandler 行为一致）。
-                    let milliseconds = match instruction.get("time") {
-                        Some(raw) => evaluator.resolve_param(raw)?.as_int().unwrap_or(0) as u64,
-                        None => 0,
-                    };
-                    let input = match instruction.get("input") {
-                        Some(raw) => evaluator.resolve_param(raw)?.as_int().unwrap_or(0) as i32,
-                        None => 0,
-                    };
-                    crate::event::WaitReason::Timed {
-                        milliseconds,
-                        input,
-                    }
+            let parse_int = |key: &str| -> i64 {
+                resolved_instruction
+                    .get(key)
+                    .and_then(|s| s.parse::<i64>().ok().or_else(|| s.parse::<f64>().ok().map(|f| f as i64)))
+                    .unwrap_or(0)
+            };
+            let scenario = parse_int("scenario") as i32;
+            let video = resolved_instruction.get("video").unwrap_or("").to_string();
+            let se = resolved_instruction.get("se").unwrap_or("").to_string();
+            let reason = if scenario != 0 {
+                crate::event::WaitReason::ScenarioTween { mode: scenario }
+            } else if !video.is_empty() {
+                crate::event::WaitReason::VideoLayer { id: video }
+            } else if !se.is_empty() {
+                let time = resolved_instruction
+                    .has("time")
+                    .then(|| parse_int("time").max(0) as u64);
+                crate::event::WaitReason::Se { id: se, time }
+            } else {
+                // scenario=0 且 se/video 为空串：回退为普通计时等待
+                // （与 WaitHandler 行为一致）。
+                let milliseconds = parse_int("time").max(0) as u64;
+                let input = parse_int("input") as i32;
+                crate::event::WaitReason::Timed {
+                    milliseconds,
+                    input,
                 }
             };
             return Ok(TagResult::Wait(Event::Wait { reason }));
@@ -2655,14 +2671,17 @@ impl Interpreter {
                 lua: &self.lua,
                 current_script: &script_name,
                 current_line,
-                instruction,
+                instruction: &resolved_instruction,
                 get_script: &get_script,
+                params_resolved: true,
             };
 
             // 获取 handler 并执行
-            if let Some(handler) = self.tag_registry.get(&instruction.tag) {
+            if let Some(handler) = self.tag_registry.get(&resolved_instruction.tag) {
                 let result = handler.execute(&mut ctx)?;
-                if instruction.get(crate::lua_engine::MESSAGE_LAYER_STATE_PREAPPLIED) != Some("1") {
+                if resolved_instruction.get(crate::lua_engine::MESSAGE_LAYER_STATE_PREAPPLIED)
+                    != Some("1")
+                {
                     match &result {
                         TagResult::Emit(Event::MessageLayerSwitch { id, stack, .. }) => {
                             ctx.variables
@@ -2678,15 +2697,15 @@ impl Interpreter {
             } else {
                 unreachable!()
             }
-        } else if self.macros.contains(&instruction.tag) {
+        } else if self.macros.contains(&resolved_instruction.tag) {
             // 内建与 Lua filter 都未处理：查宏表（docs/spec/macro.md），
             // 命中则展开为合成脚本并以 call 语义执行。
-            self.invoke_macro(instruction, &script_name, current_line)
+            self.invoke_macro(&resolved_instruction, &script_name, current_line)
         } else {
             // Lua filter 也未注册，回退：发出自定义事件。
             Ok(TagResult::Emit(Event::Custom {
-                tag: instruction.tag.clone(),
-                params: instruction.params.clone(),
+                tag: resolved_instruction.tag.clone(),
+                params: resolved_instruction.params.clone(),
             }))
         }
     }
@@ -2740,11 +2759,17 @@ impl Interpreter {
     ///
     /// 调用签名与 `calllua` 一致：`func(__engine, param_table)`。
     /// 非零返回值表示脚本已经处理，0/nil 表示继续执行引擎默认处理。
-    fn dispatch_lua_tag_filter(
+    fn dispatch_lua_tag_filter_resolved(
         &mut self,
-        instruction: &Instruction,
+        raw_instruction: &Instruction,
+        resolved_instruction: &Instruction,
     ) -> Result<LuaTagFilterDecision> {
-        self.dispatch_lua_tag_filter_inner(instruction, true)
+        self.dispatch_lua_tag_filter_with_raw(
+            raw_instruction,
+            resolved_instruction,
+            false,
+            Some(resolved_instruction.clone()),
+        )
     }
 
     fn dispatch_lua_tag_filter_inner(
@@ -2752,9 +2777,19 @@ impl Interpreter {
         instruction: &Instruction,
         resolve_params: bool,
     ) -> Result<LuaTagFilterDecision> {
+        self.dispatch_lua_tag_filter_with_raw(instruction, instruction, resolve_params, None)
+    }
+
+    fn dispatch_lua_tag_filter_with_raw(
+        &mut self,
+        raw_instruction: &Instruction,
+        param_instruction: &Instruction,
+        resolve_params: bool,
+        saved_resolved: Option<Instruction>,
+    ) -> Result<LuaTagFilterDecision> {
         if let Some(filter) = &self.io_filter {
-            if filter.instruction.tag != instruction.tag
-                || filter.instruction.params != instruction.params
+            if filter.instruction.tag != raw_instruction.tag
+                || filter.instruction.params != raw_instruction.params
             {
                 return Err(Error::RuntimeError {
                     line: self.current_line,
@@ -2768,8 +2803,8 @@ impl Interpreter {
             self.io_filter = None;
             return Ok(decision);
         }
-        let tag = instruction.tag.as_str();
-        let params = &instruction.params;
+        let tag = param_instruction.tag.as_str();
+        let params = &param_instruction.params;
         // 查找 filter.<tag> 函数，嵌套路径如 tags.msgon 走 Lua 递归解析。
         let func: mlua::Function = {
             let tags: mlua::Table = match self.lua.named_registry_value(TAG_FILTER_REGISTRY_KEY) {
@@ -2805,7 +2840,7 @@ impl Interpreter {
                 if k.starts_with("__art3m1s_") {
                     continue;
                 }
-                param_table.set(k.as_str(), evaluator.resolve_param_str(v)?)?;
+                param_table.set(k.as_str(), evaluator.resolve_tag_param(v))?;
             }
         } else {
             for (k, v) in params {
@@ -2826,7 +2861,8 @@ impl Interpreter {
             if task.step(None)? == crate::io_continuation::IoProgress::Waiting {
                 self.io_task = Some(task);
                 self.io_filter = Some(PendingLuaFilter {
-                    instruction: instruction.clone(),
+                    instruction: raw_instruction.clone(),
+                    resolved_instruction: saved_resolved,
                     origin: FilterOrigin::Inline,
                     decision: None,
                 });
@@ -3556,6 +3592,16 @@ impl Interpreter {
     ) {
         let mut ctx = self.engine_ctx.lock().unwrap();
         ctx.tag_queue.extend(tags);
+    }
+
+    /// Take all currently queued tags (both immediate and deferred) and reset
+    /// the immediate tag prefix counter.
+    pub fn take_queued_tags(
+        &mut self,
+    ) -> Vec<(String, std::collections::HashMap<String, String>)> {
+        let mut ctx = self.engine_ctx.lock().unwrap();
+        ctx.immediate_tag_count = 0;
+        std::mem::take(&mut ctx.tag_queue)
     }
 
     /// Park the current wait before appending Host-dispatched tags. Returning
@@ -6349,6 +6395,264 @@ end
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].0, 1);
         assert!(entries[0].1.contains("init_with_io_and_missing_hook"));
+    }
+
+    #[test]
+    fn unified_tag_param_resolution_supports_double_dollar_and_all_attributes() {
+        let mut it = Interpreter::new(InterpreterConfig::default());
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&events);
+        it.set_callback(move |event| {
+            recorded.lock().unwrap().push(event);
+            CallbackResult::Continue
+        });
+        let script = r#"*top
+[var name="t.target" data="g.val"]
+[var name="g.val" data="resolved_via_double_dollar"]
+[var name="t.out" data="$$t.target"]
+[var name="t.prefix" data="entry"]
+[var name="t.idx" data="2"]
+[var name="entry.2.open" data="opened"]
+[var name="t.dynamic" data="$$t.prefix + '.' + t.idx + '.open'"]
+[var name="t.price" data="$'$100'"]
+[var name="t.price_copy" data="$t.price"]
+[var name="t.probe" data="g.val"]
+[var system="var_exist" target="$t.probe" name="t.exists"]
+[var name="t.key" data="27"]
+[setonpush key="$t.key" handler="calllua" function="on_key"]
+[var name="t.dyn_tag" data="var,name,t.from_tag,data,ok"]
+[tag data="$t.dyn_tag"]
+[var name="t.ms" data="350"]
+[trans type="1" time="$t.ms"]
+[var name="t.shot" data="thumb.png"]
+[savess file="$t.shot" width="160" height="90"]
+[calllua function="capture" ver="1.80" code="007" price="$t.price"]
+[lua]
+function capture(e, p)
+    got_ver = p.ver
+    got_code = p.code
+    got_price = p.price
+end
+[/lua]
+"#;
+        it.load_script("main.iet", script).unwrap();
+        it.start("main.iet", "top").unwrap();
+        assert!(matches!(it.run().unwrap(), ExecutionResult::Completed));
+
+        assert_eq!(
+            it.get_variable("t.out").map(|v| v.as_string()),
+            Some("resolved_via_double_dollar".to_string())
+        );
+        assert_eq!(
+            it.get_variable("t.dynamic").map(|v| v.as_string()),
+            Some("opened".to_string())
+        );
+        assert_eq!(
+            it.get_variable("t.price_copy").map(|v| v.as_string()),
+            Some("$100".to_string()),
+            "values retrieved from a variable must not be double-evaluated as $ expressions"
+        );
+        assert_eq!(it.get_variable("t.exists"), Some(Value::Bool(true)));
+        assert_eq!(
+            it.get_variable("t.from_tag").map(|v| v.as_string()),
+            Some("ok".to_string())
+        );
+        assert_eq!(it.lua().globals().get::<String>("got_ver").unwrap(), "1.80");
+        assert_eq!(it.lua().globals().get::<String>("got_code").unwrap(), "007");
+        assert_eq!(
+            it.lua().globals().get::<String>("got_price").unwrap(),
+            "$100"
+        );
+
+        let emitted = events.lock().unwrap();
+        assert!(emitted.iter().any(|e| matches!(
+            e,
+            Event::SetEventHandler {
+                event_name,
+                extra_params,
+                ..
+            } if event_name == "push" && extra_params.get("key").map(String::as_str) == Some("27")
+        )));
+        assert!(
+            emitted
+                .iter()
+                .any(|e| matches!(e, Event::Trans { time: Some(350), .. }))
+        );
+        assert!(emitted.iter().any(|e| matches!(
+            e,
+            Event::SaveScreenshot {
+                file,
+                width: Some(160),
+                height: Some(90),
+            } if file == "thumb.png"
+        )));
+    }
+
+    #[test]
+    fn expression_errors_resolve_to_empty_and_falsy_estimate() {
+        let mut it = Interpreter::new(InterpreterConfig::default());
+        let script = r#"*top
+[var name="t.mode" data="active"]
+[var name="t.branch" data="else"]
+[if estimate="$t.mode ~= 'none'"]
+[var name="t.branch" data="then"]
+[/if]
+[var name="t.div0" data="$10 / 0"]
+[var name="t.mod0" data="$10 % 0"]
+[var name="t.unbalanced" data="$(t.mode"]
+[var name="t.unclosed" data="$'unterminated"]
+"#;
+        it.load_script("main.iet", script).unwrap();
+        it.start("main.iet", "top").unwrap();
+        assert!(matches!(it.run().unwrap(), ExecutionResult::Completed));
+
+        assert_eq!(
+            it.get_variable("t.branch").map(|v| v.as_string()),
+            Some("else".to_string())
+        );
+        assert_eq!(
+            it.get_variable("t.div0").map(|v| v.as_string()),
+            Some(String::new())
+        );
+        assert_eq!(
+            it.get_variable("t.mod0").map(|v| v.as_string()),
+            Some(String::new())
+        );
+        assert_eq!(
+            it.get_variable("t.unbalanced").map(|v| v.as_string()),
+            Some(String::new())
+        );
+        assert_eq!(
+            it.get_variable("t.unclosed").map(|v| v.as_string()),
+            Some(String::new())
+        );
+    }
+
+    #[test]
+    fn lytween_supports_call_msec_and_repeat_aliases() {
+        let mut it = Interpreter::new(InterpreterConfig::default());
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&events);
+        it.set_callback(move |event| {
+            recorded.lock().unwrap().push(event);
+            CallbackResult::Continue
+        });
+        let script = r#"*top
+[lytween id="1.0" param="alpha" from="0" to="255" msec="400" repeat="2" call="1" file="cb.iet" label="done"]
+"#;
+        it.load_script("main.iet", script).unwrap();
+        it.start("main.iet", "top").unwrap();
+        assert!(matches!(it.run().unwrap(), ExecutionResult::Completed));
+
+        let emitted = events.lock().unwrap();
+        assert!(emitted.iter().any(|e| matches!(
+            e,
+            Event::LayerTween {
+                id,
+                time: Some(400),
+                loop_count: Some(2),
+                handler_file: Some(file),
+                handler_label: Some(label),
+                handler_call: true,
+                ..
+            } if id == "1.0" && file == "cb.iet" && label == "done"
+        )));
+    }
+
+    #[test]
+    fn native_lua_host_bindings_and_system_defaults() {
+        struct DebugSkipCallbacks {
+            skips: Arc<Mutex<Vec<i64>>>,
+        }
+        impl EngineCallbacks for DebugSkipCallbacks {
+            fn debug(&self, _level: i32, _data: &str, _raw: bool) {}
+            fn enqueue_tag(&self, _tag: String, _params: HashMap<String, String>) {}
+            fn set_event_handler(&self, _handlers: HashMap<String, String>) {}
+            fn get_script_status(&self) -> u8 {
+                0
+            }
+            fn is_key_down(&self, _key_id: u32) -> bool {
+                false
+            }
+            fn is_key_down_edge(&self, _key_id: u32) -> bool {
+                false
+            }
+            fn is_key_up_edge(&self, _key_id: u32) -> bool {
+                false
+            }
+            fn is_decide(&self) -> bool {
+                false
+            }
+            fn get_mouse_point(&self) -> (i32, i32) {
+                (0, 0)
+            }
+            fn get_touch_count(&self) -> u32 {
+                0
+            }
+            fn get_touch_point(&self, _index: u32) -> (i32, i32) {
+                (0, 0)
+            }
+            fn is_file_exists(&self, _path: &str) -> bool {
+                false
+            }
+            fn file_operation(&self, _command: &str, _params: HashMap<String, String>) {}
+            fn include(&self, _path: &str) {}
+            fn override_key(&self, _from: u32, _to: u32) {}
+            fn set_flick_sensitivity(&self, _sensitivity: f64) {}
+            fn get_script_block(&self) -> HashMap<String, String> {
+                HashMap::new()
+            }
+            fn get_script_stack(&self) -> Vec<HashMap<String, String>> {
+                Vec::new()
+            }
+            fn get_script_wait_reason(&self) -> u8 {
+                0
+            }
+            fn debug_skip(&self, index: i64) {
+                self.skips.lock().unwrap().push(index);
+            }
+        }
+
+        let mut it = Interpreter::new(InterpreterConfig::default());
+        let skips = Arc::new(Mutex::new(Vec::new()));
+        it.set_engine_callbacks(Box::new(DebugSkipCallbacks {
+            skips: Arc::clone(&skips),
+        }));
+
+        it.lua()
+            .load(
+                r#"
+                local e = __engine
+                assert(tonumber(e:var("s.windowsfeaturelevel")) == 0)
+                assert(tonumber(e:var("s.windowsfeaturelevel")) < 45056)
+                assert(e:var("s.overflowed") == "0")
+                assert(e:var("s.windowstouch") == "0")
+                assert(e:var("s.llp64") == "1")
+                assert(e:var("s.lp64") == "0")
+                assert(e:var("s.enterbuttonassign") == "0")
+                assert(#e:var("s.builddate") > 0)
+
+                assert(e:initNis(0.5) == true)
+                assert(e:initNis("bad") == nil)
+                assert(e:callOeAPI({ command = "noop" }) == nil)
+                local ver = e:getEmoteVersion()
+                assert(type(ver) == "string" and ver:match("^[0-9%.]+\n"))
+
+                e:setEventHandler{ onClickWait = "click_wait_in_cb" }
+                e:debugSkip{ index = 99 }
+                e:debugSkip{ line = 12 }
+                e:debugSkip{ label = "target" }
+                "#,
+            )
+            .exec()
+            .unwrap();
+
+        let handlers = it.engine_context().lock().unwrap().event_handlers.clone();
+        assert_eq!(
+            handlers.get("onClickWaitIn").map(String::as_str),
+            Some("click_wait_in_cb")
+        );
+        assert_eq!(*skips.lock().unwrap(), vec![99, 12, 1]);
     }
 
     struct TestCallbacks {

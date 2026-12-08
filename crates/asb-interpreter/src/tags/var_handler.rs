@@ -53,6 +53,8 @@ pub struct HostQueryHooks {
     /// 当前消息层文本度量 `(整体宽度, 总高度, 最后一行宽度)`。
     /// 供 get_message_layer_width/height/line_width。
     pub message_layer_metrics: Box<dyn Fn() -> (f32, f32, f32) + Send + Sync>,
+    /// 当前消息层的缩进嵌套层数（供 get_message_layer_indent_nest）。
+    pub message_layer_indent_nest: Box<dyn Fn() -> usize + Send + Sync>,
 }
 
 impl std::fmt::Debug for HostQueryHooks {
@@ -101,6 +103,21 @@ fn set_pseudo_array(name: &str, items: Option<&[String]>, variables: &mut Variab
     variables.set(&format!("{name}.size"), Value::Int(items.len() as i64));
 }
 
+fn parse_resolved_var_value(value: &str) -> Value {
+    if let Ok(n) = value.parse::<i64>()
+        && n.to_string() == value
+    {
+        Value::Int(n)
+    } else if let Ok(n) = value.parse::<f64>()
+        && n.is_finite()
+        && n.to_string() == value
+    {
+        Value::Float(n)
+    } else {
+        Value::String(value.to_string())
+    }
+}
+
 /// 应用一个 `var` 标签到变量存储（同步落值）。
 ///
 /// 这是 `[var ...]` 标签语义的纯逻辑实现，VarHandler 与 Lua 的 `e:tag{"var",...}`
@@ -108,72 +125,61 @@ fn set_pseudo_array(name: &str, items: Option<&[String]>, variables: &mut Variab
 /// 内 `e:tag{"var", name="t.w", system=...}` 之后立刻 `e:var("t.w")` 时，必须已经落值，
 /// 否则读到 nil。把落值动作放在入队/执行的同一处，即可消除该时序窗口。
 ///
-/// 表达式参数（system 变体的 source/string/... 以及简单形式的 data）在此就地解析。
+/// 所有含前导 `$` 的参数在此统一求值，支持 `$$` 多级间接寻址，与原版引擎派发管线一致。
 pub fn apply_var_tag(
     params: &HashMap<String, String>,
     variables: &mut VariableStore,
 ) -> Result<()> {
+    let raw_data_is_expr = params.get("data").is_some_and(|v| v.starts_with('$'));
+    let resolved_params = {
+        let evaluator = ExpressionEvaluator::new(variables);
+        let mut out = HashMap::with_capacity(params.len());
+        for (key, value) in params {
+            out.insert(key.clone(), evaluator.resolve_tag_param(value));
+        }
+        out
+    };
+    apply_var_tag_resolved(&resolved_params, raw_data_is_expr, variables)
+}
+
+/// Apply a `var` tag whose `$`-prefixed parameters have already been resolved
+/// once at tag dispatch time.
+pub fn apply_var_tag_resolved(
+    params: &HashMap<String, String>,
+    raw_data_is_expr: bool,
+    variables: &mut VariableStore,
+) -> Result<()> {
     variables.with_local_writes(param_is_on(params.get("writelocal")), |variables| {
-        apply_var_tag_inner(params, variables)
+        apply_var_tag_resolved_inner(params, raw_data_is_expr, variables)
     })
 }
 
-fn apply_var_tag_inner(
+fn apply_var_tag_resolved_inner(
     params: &HashMap<String, String>,
+    raw_data_is_expr: bool,
     variables: &mut VariableStore,
 ) -> Result<()> {
-    // Variable destinations are expressions too.  Compiled Artemis macros
-    // commonly use names such as `$'slider.' + id + '.file'` to create a
-    // per-instance value.  Resolving only `data` (the old behaviour) stores
-    // the literal expression as the key; a later `$slider.(id).file` lookup
-    // then evaluates to the missing-value sentinel `0`.
-    //
-    // Work on a shallow copy so all system= variants (delete, var_exist,
-    // pseudo-array queries, ...) observe the same resolved destination while
-    // retaining the original parameter map owned by the instruction.
-    let mut effective_params;
-    let params = if let Some(raw_name) = params.get("name") {
-        let resolved_name = {
-            let evaluator = ExpressionEvaluator::new(variables);
-            evaluator.resolve_param_str(raw_name)?
-        };
-        if resolved_name != *raw_name {
-            effective_params = params.clone();
-            effective_params.insert("name".to_string(), resolved_name);
-            &effective_params
-        } else {
-            params
-        }
-    } else {
-        params
-    };
-
     if let Some(system) = params.get("system") {
-        let system = system.clone();
-
-        // 先解析所有可能含表达式的参数（解析期间只读 variables）。
         let mut resolved: HashMap<String, Value> = HashMap::new();
-        {
-            let evaluator = ExpressionEvaluator::new(variables);
-            for key in &[
-                "source", "string", "min", "max", "position", "length", "file", "target",
-                "message", "key",
-            ] {
-                if let Some(val) = params.get(*key) {
-                    resolved.insert(key.to_string(), evaluator.resolve_param(val)?);
-                }
+        for key in &[
+            "source", "string", "min", "max", "position", "length", "file", "target", "message",
+            "key",
+        ] {
+            if let Some(val) = params.get(*key) {
+                resolved.insert(key.to_string(), parse_resolved_var_value(val));
             }
         }
 
-        execute_var_system(&system, params, &resolved, variables)?;
+        execute_var_system(system, params, &resolved, variables)?;
         return Ok(());
     }
 
     let name = params.get("name").map(|s| s.as_str()).unwrap_or("");
     let data = params.get("data").map(|s| s.as_str()).unwrap_or("");
-    let value = {
-        let evaluator = ExpressionEvaluator::new(variables);
-        evaluator.resolve_param(data)?
+    let value = if !raw_data_is_expr && data.starts_with('\'') && data.ends_with('\'') && data.len() >= 2 {
+        Value::String(data[1..data.len() - 1].to_string())
+    } else {
+        parse_resolved_var_value(data)
     };
     variables.set(name, value);
     Ok(())
@@ -191,14 +197,16 @@ pub fn execute_var_system(
 
     match system {
         "var_exist" => {
-            let target = params.get("target").map(|s| s.as_str()).unwrap_or("");
+            let target = get_resolved("target")
+                .map(Value::as_string)
+                .unwrap_or_else(|| params.get("target").cloned().unwrap_or_default());
             let name = params.get("name").map(|s| s.as_str()).unwrap_or("");
             let local = params.get("local").map(|s| s.as_str()) == Some("1");
 
             let exists = if local {
-                variables.contains_macro_local(target)
+                variables.contains_macro_local(&target)
             } else {
-                variables.contains(target)
+                variables.contains(&target)
             };
 
             variables.set(name, Value::Bool(exists));
@@ -552,6 +560,13 @@ pub fn execute_var_system(
                 _ => line_width,
             };
             variables.set(name, Value::Float(value as f64));
+        }
+
+        // 当前消息层缩进嵌套深度（对应 [indent] / [/indent] 栈深度）。
+        "get_message_layer_indent_nest" => {
+            let name = params.get("name").map(|s| s.as_str()).unwrap_or("");
+            let nest = with_host_hooks(variables, |h| (h.message_layer_indent_nest)()).unwrap_or(0);
+            variables.set(name, Value::Int(nest as i64));
         }
 
         "get_layer_info" | "get_font" => {
@@ -1174,6 +1189,7 @@ mod tests {
                 (id == "adv01").then(|| vec!["[print data=\"cur\"]".to_string()])
             }),
             message_layer_metrics: Box::new(|| (320.0, 48.0, 120.0)),
+            message_layer_indent_nest: Box::new(|| 2),
         };
 
         let run = |params: &[(&str, &str)]| {
@@ -1232,6 +1248,62 @@ mod tests {
         assert_eq!(h.get("t.h").and_then(Value::as_float), Some(48.0));
         let lw = run(&[("system", "get_message_layer_line_width"), ("name", "t.lw")]);
         assert_eq!(lw.get("t.lw").and_then(Value::as_float), Some(120.0));
+        let nest = run(&[
+            ("system", "get_message_layer_indent_nest"),
+            ("name", "t.nest"),
+        ]);
+        assert_eq!(nest.get("t.nest").and_then(Value::as_int), Some(2));
+    }
+
+    #[test]
+    fn var_system_resolves_expression_params_uniformly() {
+        let mut vars = VariableStore::new();
+        vars.set("g.flag", Value::Int(1));
+        vars.set("t.probe", Value::String("g.flag".into()));
+        vars.set("t.sound_id", Value::String("se01".into()));
+        vars.set_host_query_hooks(HostQueryHooks {
+            file_exists: Box::new(|_, _| false),
+            file_crc32: Box::new(|_| None),
+            file_update_time: Box::new(|_| None),
+            sound_info: Box::new(|| SoundInfoSnapshot {
+                bgm: None,
+                se: vec![SoundChannelInfo {
+                    id: "se01".into(),
+                    playing: true,
+                    gain: 750,
+                    pan: -250,
+                }],
+            }),
+            backlog_size: Box::new(|| 0),
+            backlog_tags: Box::new(|_, _| None),
+            message_tags: Box::new(|_, _| None),
+            message_layer_metrics: Box::new(|| (0.0, 0.0, 0.0)),
+            message_layer_indent_nest: Box::new(|| 0),
+        });
+
+        apply_var_tag(
+            &HashMap::from([
+                ("system".into(), "var_exist".into()),
+                ("target".into(), "$t.probe".into()),
+                ("name".into(), "t.exists".into()),
+            ]),
+            &mut vars,
+        )
+        .unwrap();
+        assert_eq!(vars.get("t.exists"), Some(&Value::Bool(true)));
+
+        apply_var_tag(
+            &HashMap::from([
+                ("system".into(), "get_sound_info".into()),
+                ("id".into(), "$t.sound_id".into()),
+                ("name".into(), "t.snd".into()),
+            ]),
+            &mut vars,
+        )
+        .unwrap();
+        assert_eq!(vars.get("t.snd.playing"), Some(&Value::Int(1)));
+        assert_eq!(vars.get("t.snd.gain"), Some(&Value::Int(750)));
+        assert_eq!(vars.get("t.snd.pan"), Some(&Value::Int(-250)));
     }
 
     #[test]

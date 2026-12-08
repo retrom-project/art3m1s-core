@@ -126,6 +126,7 @@ impl CoreRuntime {
         snapshot.text_metrics = renderer
             .active_layer_text_metrics()
             .unwrap_or((0.0, 0.0, 0.0));
+        snapshot.indent_nest = renderer.active_layer_indent_nest();
     }
 
     /// Advances reveal animation and returns whether its visible output may

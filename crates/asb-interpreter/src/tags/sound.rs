@@ -408,6 +408,7 @@ mod tests {
             current_line: 0,
             instruction: &instruction,
             get_script: &get_script,
+            params_resolved: false,
         };
         handler.execute(&mut ctx).unwrap()
     }

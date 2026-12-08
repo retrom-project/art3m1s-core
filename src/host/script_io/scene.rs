@@ -4,11 +4,13 @@ use crate::compositor::{Compositor, TextureInfo, TweenHandler};
 use crate::host::frame::FrameTexture;
 use crate::host::input::InputFrame;
 use crate::host::media::VideoFrame;
+use crate::text::TextRenderer;
 use crate::video_layer::{
     VIDEO_LAYER_TEXTURE_PREFIX, is_video_layer_texture_name, video_layer_texture_name,
 };
 use asb_interpreter::event::{LayerEvent, WaitReason};
 use asb_interpreter::lua_engine::EngineCallbacks;
+use asb_interpreter::tags::var_handler::{HostQueryHooks, SoundInfoSnapshot};
 use std::collections::HashSet;
 use std::io::Cursor;
 use std::sync::{Arc, Mutex};
@@ -44,6 +46,12 @@ impl ScriptIoSession {
             ..Default::default()
         })));
         let reduced_scene = scene.0.clone();
+        let hook_sound = scene.0.clone();
+        let hook_backlog_size = scene.0.clone();
+        let hook_backlog_tags = scene.0.clone();
+        let hook_message_tags = scene.0.clone();
+        let hook_metrics = scene.0.clone();
+        let hook_indent_nest = scene.0.clone();
         self.scene = Some(SceneIo {
             scene: scene.0.clone(),
             pending: None,
@@ -54,6 +62,56 @@ impl ScriptIoSession {
             pointer: Default::default(),
         });
         self.interpreter.set_engine_callbacks(Box::new(scene));
+        self.interpreter.set_host_query_hooks(HostQueryHooks {
+            file_exists: Box::new(|_, _| false),
+            file_crc32: Box::new(|_| None),
+            file_update_time: Box::new(|_| None),
+            sound_info: Box::new(move || hook_sound.lock().unwrap().sound_info.clone()),
+            backlog_size: Box::new(move || {
+                hook_backlog_size
+                    .lock()
+                    .unwrap()
+                    .text
+                    .renderer
+                    .font_state()
+                    .get_backlog_size()
+            }),
+            backlog_tags: Box::new(move |page, allfont| {
+                hook_backlog_tags
+                    .lock()
+                    .unwrap()
+                    .text
+                    .renderer
+                    .font_state()
+                    .get_backlog_tags(page, allfont)
+            }),
+            message_tags: Box::new(move |id, allfont| {
+                hook_message_tags
+                    .lock()
+                    .unwrap()
+                    .text
+                    .renderer
+                    .font_state()
+                    .get_message_tags(id, allfont)
+            }),
+            message_layer_metrics: Box::new(move || {
+                hook_metrics
+                    .lock()
+                    .unwrap()
+                    .text
+                    .renderer
+                    .active_layer_text_metrics()
+                    .unwrap_or((0.0, 0.0, 0.0))
+            }),
+            message_layer_indent_nest: Box::new(move || {
+                hook_indent_nest
+                    .lock()
+                    .unwrap()
+                    .text
+                    .renderer
+                    .active_layer_indent_nest()
+            }),
+        });
         self.interpreter.set_callback(move |event| match event {
             Event::Layer(_)
             | Event::LayerEventHandler { .. }
@@ -164,6 +222,7 @@ impl ScriptIoSession {
 struct SceneProjection {
     compositor: Compositor,
     lua_volumes: audio::LuaVolumes,
+    sound_info: SoundInfoSnapshot,
     input: InputFrame,
     magic_paths: crate::magic_path::MagicPathTable,
     textures: HashMap<String, Option<Arc<FrameTexture>>>,
@@ -184,6 +243,7 @@ struct SceneProjection {
     script_status: u8,
     script_status_override: Option<u8>,
     script_forced_stop: bool,
+    debug_skip_active: bool,
 }
 
 enum QueryCompositor<'a> {
@@ -502,6 +562,19 @@ impl TextureRead {
 }
 
 impl SceneIo {
+    pub(super) fn set_sound_info(&self, snapshot: SoundInfoSnapshot) {
+        self.scene.lock().unwrap().sound_info = snapshot;
+    }
+
+    pub(super) fn debug_skip_active(&self) -> bool {
+        self.scene.lock().unwrap().debug_skip_active
+    }
+
+    pub(super) fn take_debug_skip_active(&self) -> bool {
+        let mut scene = self.scene.lock().unwrap();
+        std::mem::take(&mut scene.debug_skip_active)
+    }
+
     pub(super) fn flush_lua_volumes(
         &self,
         transport: &mut SessionTransport,
@@ -645,6 +718,7 @@ impl SceneIo {
         if let Some(override_status) = scene.script_status_override.take() {
             if override_status == 0 {
                 scene.script_forced_stop = false;
+                scene.debug_skip_active = false;
                 scene.script_status = 0;
                 return true;
             }
@@ -696,6 +770,7 @@ impl SceneIo {
         self.pointer = Default::default();
         scene.script_status_override = None;
         scene.script_forced_stop = false;
+        scene.debug_skip_active = false;
         scene.dirty = true;
     }
 
@@ -710,6 +785,7 @@ impl SceneIo {
             let mut scene = self.scene.lock().unwrap();
             scene.compositor.reset_for_engine();
             scene.lua_volumes = Default::default();
+            scene.sound_info = SoundInfoSnapshot::default();
             scene.input = Default::default();
             scene.video_frames.clear();
             scene.pending_video_frames.clear();
@@ -720,6 +796,7 @@ impl SceneIo {
             scene.script_status = 0;
             scene.script_status_override = None;
             scene.script_forced_stop = false;
+            scene.debug_skip_active = false;
             scene.text.atlases.clear();
             scene.dirty = true;
         }
@@ -1118,8 +1195,18 @@ impl EngineCallbacks for SceneCallbacks {
     }
     fn set_script_status(&self, status: u8) {
         let mut scene = self.0.lock().unwrap();
+        if status == 0 {
+            scene.debug_skip_active = false;
+        }
         scene.script_status_override = Some(status);
         scene.script_status = status;
+    }
+    fn debug_skip(&self, index: i64) {
+        if index > 0 {
+            let mut scene = self.0.lock().unwrap();
+            scene.debug_skip_active = true;
+            scene.script_status = 4;
+        }
     }
     fn get_window_state(&self) -> (bool, bool) {
         self.0.lock().unwrap().input.window_state
