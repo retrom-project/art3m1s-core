@@ -77,6 +77,9 @@ pub struct ExecutionContext<'a> {
     pub instruction: &'a Instruction,
     /// 获取脚本的函数
     pub get_script: &'a dyn Fn(&str) -> Option<&'a Script>,
+    /// True when `instruction.params` has already passed through unified tag
+    /// parameter `$`-expression resolution in `Interpreter::execute_tag`.
+    pub params_resolved: bool,
 }
 
 impl<'a> ExecutionContext<'a> {
@@ -85,10 +88,24 @@ impl<'a> ExecutionContext<'a> {
         ExpressionEvaluator::new(self.variables)
     }
 
+    /// Resolve a parameter value without re-evaluating `$` when params were
+    /// already resolved at tag dispatch time.
+    pub fn resolve_value_str(&self, value: &str) -> Result<String> {
+        if self.params_resolved {
+            Ok(value.to_string())
+        } else {
+            self.evaluator().resolve_param_str(value)
+        }
+    }
+
     /// 解析参数值（处理表达式）
     pub fn resolve_param(&self, key: &str) -> Result<Value> {
         let value = self.instruction.get(key).unwrap_or("");
-        self.evaluator().resolve_param(value)
+        if self.params_resolved {
+            Ok(self.evaluator().resolve_param_literal(value))
+        } else {
+            self.evaluator().resolve_param(value)
+        }
     }
 
     /// 解析 ID 类参数，保留字符串形态（不做数值强转）。
@@ -100,7 +117,7 @@ impl<'a> ExecutionContext<'a> {
     /// [`ExpressionEvaluator::resolve_param_str`]: crate::expression::ExpressionEvaluator::resolve_param_str
     pub fn resolve_param_str(&self, key: &str) -> Result<String> {
         let value = self.instruction.get(key).unwrap_or("");
-        self.evaluator().resolve_param_str(value)
+        self.resolve_value_str(value)
     }
 
     /// 获取原始参数值
@@ -521,6 +538,7 @@ pub(crate) fn preview_sync_layer_events(
         current_line: 0,
         instruction: &instruction,
         get_script: &get_script,
+        params_resolved: false,
     };
     match handler.execute(&mut ctx) {
         Ok(TagResult::Emit(event)) => vec![event],
@@ -536,22 +554,30 @@ struct JumpHandler;
 
 impl TagHandler for JumpHandler {
     fn execute(&self, ctx: &mut ExecutionContext<'_>) -> Result<TagResult> {
-        let label = ctx
-            .evaluator()
-            .resolve_param_str(ctx.instruction.get("label").unwrap_or(""))?;
+        let label = ctx.resolve_param_str("label")?;
 
         // 检查条件跳转
         if let Some(cond) = ctx.instruction.get("cond") {
-            let value = ctx.evaluator().resolve_param(&format!("${}", cond))?;
-            if !value.as_bool() {
+            let cond_met = if ctx.params_resolved {
+                if cond.is_empty() {
+                    false
+                } else if let Ok(n) = cond.parse::<f64>() {
+                    n != 0.0
+                } else {
+                    ctx.evaluator().resolve_param(&format!("${}", cond))?.as_bool()
+                }
+            } else {
+                ctx.evaluator().resolve_param(&format!("${}", cond))?.as_bool()
+            };
+            if !cond_met {
                 return Ok(TagResult::Continue);
             }
         }
 
         // 跨脚本跳转
-        if let Some(file) = ctx.instruction.get("file") {
+        if ctx.instruction.get("file").is_some() {
             return Ok(TagResult::JumpExternal {
-                file: ctx.evaluator().resolve_param_str(file)?,
+                file: ctx.resolve_param_str("file")?,
                 label,
             });
         }
@@ -575,11 +601,9 @@ impl TagHandler for CallHandler {
         let file = ctx
             .instruction
             .get("file")
-            .map(|file| ctx.evaluator().resolve_param_str(file))
+            .map(|_| ctx.resolve_param_str("file"))
             .transpose()?;
-        let label = ctx
-            .evaluator()
-            .resolve_param_str(ctx.instruction.get("label").unwrap_or(""))?;
+        let label = ctx.resolve_param_str("label")?;
 
         // Artemis system macros use the numeric string `0` for an optional
         // callback that was not configured (for example slider drag hooks).
@@ -721,7 +745,11 @@ struct VarHandler;
 
 impl TagHandler for VarHandler {
     fn execute(&self, ctx: &mut ExecutionContext<'_>) -> Result<TagResult> {
-        var_handler::apply_var_tag(&ctx.instruction.params, ctx.variables)?;
+        if ctx.params_resolved {
+            var_handler::apply_var_tag_resolved(&ctx.instruction.params, false, ctx.variables)?;
+        } else {
+            var_handler::apply_var_tag(&ctx.instruction.params, ctx.variables)?;
+        }
         Ok(TagResult::Continue)
     }
 }
@@ -743,21 +771,22 @@ struct DialogHandler;
 
 impl TagHandler for DialogHandler {
     fn execute(&self, ctx: &mut ExecutionContext<'_>) -> Result<TagResult> {
-        let title = ctx.resolve_param("title")?.as_string();
-        let message = ctx.resolve_param("message")?.as_string();
+        let title = ctx.resolve_param_str("title")?;
+        let message = ctx.resolve_param_str("message")?;
         let varname = ctx
             .instruction
             .get("varname")
-            .filter(|value| !value.is_empty())
-            .map(String::from);
+            .map(|_| ctx.resolve_param_str("varname"))
+            .transpose()?
+            .filter(|value| !value.is_empty());
         let textfield = ctx
             .instruction
             .get("textfield")
-            .filter(|value| !value.is_empty())
-            .map(String::from);
+            .map(|_| ctx.resolve_param_str("textfield"))
+            .transpose()?
+            .filter(|value| !value.is_empty());
         let textfield_size = ctx
-            .resolve_param("textfieldsize")?
-            .as_string()
+            .resolve_param_str("textfieldsize")?
             .parse::<usize>()
             .ok()
             .filter(|size| *size > 0);
@@ -827,16 +856,16 @@ struct TagTagHandler;
 
 impl TagHandler for TagTagHandler {
     fn execute(&self, ctx: &mut ExecutionContext<'_>) -> Result<TagResult> {
-        let data =
-            ctx.instruction
-                .get("data")
-                .ok_or_else(|| crate::error::Error::RuntimeError {
-                    line: ctx.current_line,
-                    message: "tag 标签缺少 data 参数".to_string(),
-                })?;
+        if ctx.instruction.get("data").is_none() {
+            return Err(crate::error::Error::RuntimeError {
+                line: ctx.current_line,
+                message: "tag 标签缺少 data 参数".to_string(),
+            });
+        }
+        let data = ctx.resolve_param_str("data")?;
 
         // 解析逗号分隔的参数，支持反斜杠转义
-        let parts = split_tag_data(data);
+        let parts = split_tag_data(&data);
         if parts.is_empty() {
             return Err(crate::error::Error::RuntimeError {
                 line: ctx.current_line,

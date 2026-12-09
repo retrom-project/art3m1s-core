@@ -308,6 +308,9 @@ pub struct ScriptIoSession {
     random_seed: u64,
     frame: Option<HostFrame>,
     frame_handler_due: bool,
+    was_click_wait: bool,
+    pending_lifecycle_handlers: VecDeque<&'static str>,
+    lifecycle_handler_running: bool,
     wait_start: Option<(u64, u64)>,
     event_filter: Option<EventFilterWork>,
     save_work: Option<SaveWork>,
@@ -382,6 +385,9 @@ impl ScriptIoSession {
             random_seed: 0,
             frame: None,
             frame_handler_due: false,
+            was_click_wait: false,
+            pending_lifecycle_handlers: VecDeque::new(),
+            lifecycle_handler_running: false,
             wait_start: None,
             event_filter: None,
             save_work: None,
@@ -518,6 +524,9 @@ impl ScriptIoSession {
         self.scenario_event = None;
         self.frame = None;
         self.frame_handler_due = false;
+        self.was_click_wait = false;
+        self.pending_lifecycle_handlers.clear();
+        self.lifecycle_handler_running = false;
         self.wait_start = None;
         self.event_filter = None;
         self.save_work = None;
@@ -644,6 +653,9 @@ impl ScriptIoSession {
         self.scenario_event = None;
         self.frame = None;
         self.frame_handler_due = false;
+        self.was_click_wait = false;
+        self.pending_lifecycle_handlers.clear();
+        self.lifecycle_handler_running = false;
         self.wait_start = None;
         self.event_filter = None;
         self.save_work = None;
@@ -808,7 +820,79 @@ impl ScriptIoSession {
         self.wait_start = None;
         self.control.reset_wait();
         self.interpreter.advance_line();
+        self.sync_click_wait_edge();
         Ok(())
+    }
+
+    pub(super) fn debug_skip_active(&self) -> bool {
+        self.scene
+            .as_ref()
+            .is_some_and(scene::SceneIo::debug_skip_active)
+    }
+
+    pub(super) fn queue_lifecycle_handler(&mut self, event: &'static str) {
+        if !matches!(self.shutdown, Shutdown::Open) {
+            return;
+        }
+        let registered = self
+            .interpreter
+            .engine_context()
+            .lock()
+            .unwrap()
+            .event_handlers
+            .contains_key(event);
+        if registered {
+            self.pending_lifecycle_handlers.push_back(event);
+        }
+    }
+
+    fn sync_click_wait_edge(&mut self) {
+        let now = matches!(
+            self.scenario_event,
+            Some(Event::Wait {
+                reason: asb_interpreter::event::WaitReason::Generic
+                    | asb_interpreter::event::WaitReason::Generic0,
+            })
+        );
+        if now == self.was_click_wait {
+            return;
+        }
+        self.was_click_wait = now;
+        self.queue_lifecycle_handler(if now {
+            "onClickWaitIn"
+        } else {
+            "onClickWaitOut"
+        });
+    }
+
+    fn park_wait_if_handler_queued_tags(&mut self) -> Result<bool, ScriptIoError> {
+        let tags = self.interpreter.take_queued_tags();
+        let has_stack_override = self
+            .interpreter
+            .engine_context()
+            .lock()
+            .unwrap()
+            .pending_stack_override
+            .is_some();
+        if (!tags.is_empty() || has_stack_override)
+            && matches!(self.scenario_event, Some(Event::Wait { .. }))
+        {
+            let event = self.scenario_event.take().unwrap();
+            self.interpreter.park_wait_for_host_dispatch(
+                &event,
+                self.wait_start.take(),
+                true,
+            )?;
+            if !tags.is_empty() {
+                self.interpreter.append_queued_tags(tags);
+            }
+            self.completed = false;
+            return Ok(true);
+        }
+        if !tags.is_empty() {
+            self.interpreter.append_queued_tags(tags);
+        }
+        Ok(false)
     }
 
     pub fn poll_events(&mut self, output: &mut [u8]) -> PollResult {
@@ -928,6 +1012,8 @@ impl ScriptIoSession {
         }
         if self.scenario_event.is_some()
             && !self.frame_handler_due
+            && self.pending_lifecycle_handlers.is_empty()
+            && !self.lifecycle_handler_running
             && self.interpreter.pending_host_io().is_none()
             && self.event_filter.is_none()
             && self.save_work.is_none()
@@ -1000,6 +1086,7 @@ impl ScriptIoSession {
             self.expire_load_transition(frame);
             self.audio.advance(frame);
             if let Some(scene) = self.scene.as_mut() {
+                scene.set_sound_info(self.audio.sound_info_snapshot());
                 self.video.advance(scene);
                 scene.advance_input(frame.monotonic_ns);
                 scene.advance_clock(frame.monotonic_ns);
@@ -1172,6 +1259,13 @@ impl ScriptIoSession {
         if let Some(response) = response {
             self.interpreter.resume_host_io(response)?;
         }
+        if self.lifecycle_handler_running && self.interpreter.pending_host_io().is_none() {
+            self.lifecycle_handler_running = false;
+            self.sync_script_status()?;
+            if self.park_wait_if_handler_queued_tags()? {
+                return Ok(ScenarioStep::Continue);
+            }
+        }
         if self.project_loading {
             if self.interpreter.prepare_host_handler()? == IoProgress::Waiting {
                 return self.interpreter_request();
@@ -1185,12 +1279,27 @@ impl ScriptIoSession {
             }
         }
         if (self.frame_handler_due
+            || !self.pending_lifecycle_handlers.is_empty()
             || matches!(self.event_filter, Some(EventFilterWork::Queued(..))))
             && self.interpreter.prepare_host_handler()? == IoProgress::Waiting
         {
             return self.interpreter_request();
         }
         self.sync_script_status()?;
+        while let Some(handler) = self.pending_lifecycle_handlers.pop_front() {
+            if self
+                .interpreter
+                .start_host_event_handler(handler, &Default::default())?
+                == IoProgress::Waiting
+            {
+                self.lifecycle_handler_running = true;
+                return self.interpreter_request();
+            }
+            self.sync_script_status()?;
+            if self.park_wait_if_handler_queued_tags()? {
+                return Ok(ScenarioStep::Continue);
+            }
+        }
         if self.frame_handler_due {
             self.frame_handler_due = false;
             if self
@@ -1292,6 +1401,10 @@ impl ScriptIoSession {
                 } else {
                     event
                 });
+                self.sync_click_wait_edge();
+                if !self.pending_lifecycle_handlers.is_empty() {
+                    return Ok(ScenarioStep::Continue);
+                }
                 Ok(ScenarioStep::Progress(ScriptIoProgress::Event))
             }
             ExecutionResult::Completed => {
@@ -2062,6 +2175,9 @@ impl ScriptIoSession {
         );
         self.translations.clear(&mut self.transport);
         self.audio.commit_restore(audio, &mut self.transport)?;
+        if let Some(scene) = &self.scene {
+            scene.set_sound_info(self.audio.sound_info_snapshot());
+        }
         self.gameplay_checkpoint = None;
         self.clear_control_modes();
         self.video.reset_playback();
@@ -2069,6 +2185,9 @@ impl ScriptIoSession {
         self.screenshot = Default::default();
         self.wait_start = None;
         self.scenario_event = None;
+        self.was_click_wait = false;
+        self.pending_lifecycle_handlers.clear();
+        self.lifecycle_handler_running = false;
         self.start_numbered_load_hook(file)
     }
 
@@ -2167,6 +2286,9 @@ impl ScriptIoSession {
         }
         if self.control.hide_active() {
             return 5;
+        }
+        if self.debug_skip_active() {
+            return 4;
         }
         match &self.scenario_event {
             None => 0,

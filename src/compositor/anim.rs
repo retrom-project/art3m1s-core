@@ -461,6 +461,7 @@ pub(crate) struct TweenRequest<'a> {
     pub(crate) delete: bool,
     pub(crate) handler_file: Option<&'a str>,
     pub(crate) handler_label: Option<&'a str>,
+    pub(crate) handler_call: bool,
     pub(crate) handler_handler: Option<&'a str>,
     pub(crate) extra_params: &'a HashMap<String, String>,
     /// 所属 `[tweenset]` 组编号；组内 tween 不做同参数替换（同图层同参数
@@ -565,7 +566,7 @@ pub(crate) fn apply_tween(scene: &mut Scene, clock_ms: u64, request: TweenReques
                 id: Some(request.id.to_string()),
                 file: request.handler_file.map(str::to_string),
                 label: request.handler_label.map(str::to_string),
-                call: false,
+                call: request.handler_call,
                 handler: request.handler_handler.map(str::to_string),
                 extra_params: request.extra_params.clone(),
             })

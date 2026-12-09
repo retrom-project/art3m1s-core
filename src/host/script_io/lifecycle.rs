@@ -162,6 +162,25 @@ impl ScriptIoSession {
                     }
                     self.resume_scenario().map(|()| None)
                 }
+                ScriptIoProgress::Event
+                    if matches!(
+                        &self.scenario_event,
+                        Some(Event::Wait {
+                            reason: asb_interpreter::event::WaitReason::Stop {
+                                reason: Some(r),
+                            },
+                        }) if r == "exskip"
+                    ) =>
+                {
+                    let was_debug_skip = self
+                        .scene
+                        .as_ref()
+                        .is_some_and(scene::SceneIo::take_debug_skip_active);
+                    if was_debug_skip {
+                        self.queue_lifecycle_handler("onDebugSkipOut");
+                    }
+                    self.resume_scenario().map(|()| None)
+                }
                 ScriptIoProgress::Event if self.has_frame_wait() => self.advance_frame_wait(frame),
                 ScriptIoProgress::Event if self.waiting_for_transition() => {
                     self.advance_transition_wait(frame)
@@ -245,6 +264,9 @@ impl ScriptIoSession {
         self.wait_start = None;
         self.scenario_event = None;
         self.frame_handler_due = false;
+        self.was_click_wait = false;
+        self.pending_lifecycle_handlers.clear();
+        self.lifecycle_handler_running = false;
         self.completed = false;
         if let Some(scene) = self.scene.as_mut() {
             scene.reset_for_engine(self.frame);

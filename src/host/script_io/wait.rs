@@ -63,7 +63,8 @@ impl ScriptIoSession {
             }
         }
         let auto = interactive && self.auto_ready(frame);
-        let skipping = self.control.skipping()
+        let debug_skipping = self.debug_skip_active();
+        let skipping = ((self.control.skipping() || debug_skipping)
             && matches!(
                 reason,
                 WaitReason::Generic
@@ -73,11 +74,12 @@ impl ScriptIoSession {
                     | WaitReason::Se { .. }
                     | WaitReason::VideoLayer { .. }
                     | WaitReason::ScenarioTween { .. }
-            );
+            ))
+            || (debug_skipping && matches!(reason, WaitReason::Timed { .. }));
         let &(start_id, start_ns) = &*self
             .wait_start
             .get_or_insert((frame.id, frame.monotonic_ns));
-        if frame.id == start_id {
+        if frame.id == start_id && !debug_skipping {
             return Ok(Some(ScriptIoProgress::Event));
         }
         let input_satisfied = !self.control.input_blocked(frame)

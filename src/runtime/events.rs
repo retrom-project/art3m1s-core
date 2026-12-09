@@ -1035,6 +1035,7 @@ impl CoreRuntime {
         let backlog_tags_snapshot = std::sync::Arc::clone(&self.query_snapshots);
         let message_tags_snapshot = std::sync::Arc::clone(&self.query_snapshots);
         let metrics_snapshot = std::sync::Arc::clone(&self.query_snapshots);
+        let indent_nest_snapshot = std::sync::Arc::clone(&self.query_snapshots);
         self.interpreter
             .set_host_query_hooks(asb_interpreter::tags::var_handler::HostQueryHooks {
                 file_exists: Box::new(move |file, save| {
@@ -1089,6 +1090,9 @@ impl CoreRuntime {
                 }),
                 message_layer_metrics: Box::new(move || {
                     metrics_snapshot.lock().unwrap().text_metrics
+                }),
+                message_layer_indent_nest: Box::new(move || {
+                    indent_nest_snapshot.lock().unwrap().indent_nest
                 }),
             });
     }
@@ -1320,6 +1324,7 @@ mod tests {
             delete: false,
             handler_file: None,
             handler_label: None,
+            handler_call: false,
             handler_handler: None,
             extra_params: std::collections::HashMap::new(),
         });
@@ -1358,6 +1363,7 @@ mod tests {
             delete: false,
             handler_file: None,
             handler_label: None,
+            handler_call: false,
             handler_handler: None,
             extra_params: std::collections::HashMap::new(),
         });

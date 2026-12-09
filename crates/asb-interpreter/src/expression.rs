@@ -74,33 +74,84 @@ impl<'a> ExpressionEvaluator<'a> {
         Self { variables }
     }
 
+    /// Parse a non-expression literal parameter value without running `$` evaluation.
+    pub fn resolve_param_literal(&self, value: &str) -> Value {
+        if value.starts_with('\'') && value.ends_with('\'') && value.len() >= 2 {
+            Value::String(value[1..value.len() - 1].to_string())
+        } else if let Ok(n) = value.parse::<i64>() {
+            Value::Int(n)
+        } else if let Ok(n) = value.parse::<f64>()
+            && n.is_finite()
+        {
+            Value::Float(n)
+        } else {
+            Value::String(value.to_string())
+        }
+    }
+
+    /// Parse a non-expression string parameter value without numeric coercion or `$` evaluation.
+    pub fn resolve_param_str_literal(&self, value: &str) -> String {
+        if value.starts_with('\'') && value.ends_with('\'') && value.len() >= 2 {
+            value[1..value.len() - 1].to_string()
+        } else {
+            value.to_string()
+        }
+    }
+
+    /// Resolve a tag parameter value using native engine dispatch semantics:
+    /// - Values without a leading `$` are returned verbatim (preserving strings
+    ///   such as layer IDs `"1.80"` or `"007"` and literal quotes).
+    /// - Values with `N >= 1` leading `$` characters strip all `N` prefixes and
+    ///   evaluate the expression `N` times (`$$expr` performs double indirection).
+    /// - Expression syntax errors or division/modulo by zero resolve to `""`
+    ///   instead of aborting script execution.
+    pub fn resolve_tag_param(&self, value: &str) -> String {
+        let dollar_count = value.bytes().take_while(|&b| b == b'$').count();
+        if dollar_count == 0 {
+            return value.to_string();
+        }
+        let mut current = value[dollar_count..].to_string();
+        for _ in 0..dollar_count {
+            if current.is_empty() {
+                return String::new();
+            }
+            let expr = strip_dollar_signs(&current);
+            match self.evaluate(&expr) {
+                Ok(val) => current = val.as_string(),
+                Err(_) => return String::new(),
+            }
+        }
+        current
+    }
+
     /// 解析参数值
     ///
-    /// - 以 $ 开头：作为表达式求值
+    /// - 以一个或多个 `$` 开头：按前缀数量逐层求值（支持 `$$` 二次间接寻址）
     /// - 以单引号包裹：字符串字面量
-    /// - 其他：直接返回原始字符串
+    /// - 其他：直接返回原始字符串或数值
     pub fn resolve_param(&self, value: &str) -> Result<Value> {
-        if value.starts_with('$') {
-            // 去除内部的 $ 前缀（表达式中的变量引用）
-            // 注意：不能去除字符串字面量中的 $
-            let expr = strip_dollar_signs(&value[1..]);
-            self.evaluate(&expr).map_err(|error| match error {
-                Error::ExpressionError(message) => {
-                    Error::ExpressionError(format!("{message}; raw={value:?}; expr={expr:?}"))
+        let dollar_count = value.bytes().take_while(|&b| b == b'$').count();
+        if dollar_count > 0 {
+            let mut current = value[dollar_count..].to_string();
+            for step in 0..dollar_count {
+                if current.is_empty() {
+                    return Ok(Value::String(String::new()));
                 }
-                other => other,
-            })
-        } else if value.starts_with('\'') && value.ends_with('\'') && value.len() >= 2 {
-            Ok(Value::String(value[1..value.len() - 1].to_string()))
-        } else {
-            // 尝试解析为数值
-            if let Ok(n) = value.parse::<i64>() {
-                Ok(Value::Int(n))
-            } else if let Ok(n) = value.parse::<f64>() {
-                Ok(Value::Float(n))
-            } else {
-                Ok(Value::String(value.to_string()))
+                let expr = strip_dollar_signs(&current);
+                let val = self.evaluate(&expr).map_err(|error| match error {
+                    Error::ExpressionError(message) => {
+                        Error::ExpressionError(format!("{message}; raw={value:?}; expr={expr:?}"))
+                    }
+                    other => other,
+                })?;
+                if step + 1 == dollar_count {
+                    return Ok(val);
+                }
+                current = val.as_string();
             }
+            Ok(Value::String(String::new()))
+        } else {
+            Ok(self.resolve_param_literal(value))
         }
     }
 
@@ -112,22 +163,13 @@ impl<'a> ExpressionEvaluator<'a> {
     /// `"1.0"` → `"1"`，尾零丢失后 ID 指向了完全不同的节点（`lydel id="1.0"`
     /// 本意删背景子树，截断成 `"1"` 后把整个根连同消息窗一起删掉）。
     ///
-    /// 仍支持 `$` 变量引用与单引号字面量；其余情况原样返回字符串。
+    /// 仍支持 `$`/`$$` 变量引用与单引号字面量；其余情况原样返回字符串。
     pub fn resolve_param_str(&self, value: &str) -> Result<String> {
-        if value.starts_with('$') {
-            let expr = strip_dollar_signs(&value[1..]);
-            self.evaluate(&expr)
-                .map(|value| value.as_string())
-                .map_err(|error| match error {
-                    Error::ExpressionError(message) => {
-                        Error::ExpressionError(format!("{message}; raw={value:?}; expr={expr:?}"))
-                    }
-                    other => other,
-                })
-        } else if value.starts_with('\'') && value.ends_with('\'') && value.len() >= 2 {
-            Ok(value[1..value.len() - 1].to_string())
+        let dollar_count = value.bytes().take_while(|&b| b == b'$').count();
+        if dollar_count > 0 {
+            self.resolve_param(value).map(|v| v.as_string())
         } else {
-            Ok(value.to_string())
+            Ok(self.resolve_param_str_literal(value))
         }
     }
 

@@ -7341,3 +7341,143 @@ end
         .unwrap();
     assert_eq!(restored, "adv");
 }
+
+#[test]
+fn v2_host_query_hooks_expose_sound_backlog_metrics_and_indent_nest() {
+    let (mut session, epoch, mut host) = playback_project(
+        r#"*top
+[splay file=bgm01 gain=650 pan=-100]
+[seplay id=ch1 file=se01 gain=800 pan=250]
+[indent pair="AB" nest=1]
+[chgmsg id=adv]
+[print data="AB"]
+[rp backlog=1]
+[print data="AA"]
+[var system=get_sound_info name=t.bgm]
+[var system=get_sound_info id=ch1 name=t.se]
+[var system=get_backlog_size name=t.bl_size]
+[var system=get_backlog_tags page=0 name=t.bl]
+[var system=get_message_tags id=adv name=t.msg]
+[var system=get_message_layer_indent_nest name=t.nest]
+[var system=get_message_layer_width name=t.w]
+[var system=get_message_layer_height name=t.h]
+[var system=get_message_layer_line_width name=t.lw]
+[stop]
+"#
+        .as_bytes(),
+    );
+    session.media_enabled = true;
+    session.set_default_font(epoch, &test_font()).unwrap();
+    drive_playback_boot(&mut session, &mut host);
+
+    let var = |name: &str| {
+        session
+            .interpreter()
+            .get_variable(name)
+            .map(|v| v.as_string())
+    };
+    assert_eq!(var("t.bgm.playing").as_deref(), Some("1"));
+    assert_eq!(var("t.bgm.gain").as_deref(), Some("650"));
+    assert_eq!(var("t.bgm.pan").as_deref(), Some("-100"));
+    assert_eq!(var("t.bgm.size").as_deref(), Some("1"));
+    assert_eq!(var("t.se.playing").as_deref(), Some("1"));
+    assert_eq!(var("t.se.gain").as_deref(), Some("800"));
+    assert_eq!(var("t.se.pan").as_deref(), Some("250"));
+    assert_eq!(var("t.bl_size").as_deref(), Some("1"));
+    assert_eq!(var("t.bl.size").as_deref(), Some("1"));
+    assert_eq!(var("t.msg.size").as_deref(), Some("1"));
+    assert_eq!(var("t.nest").as_deref(), Some("2"));
+    assert!(
+        session
+            .interpreter()
+            .get_variable("t.h")
+            .and_then(|v| v.as_float())
+            .unwrap_or(0.0)
+            > 0.0
+    );
+}
+
+#[test]
+fn v2_host_click_wait_and_debug_skip_lifecycle_handlers() {
+    let (mut session, epoch, mut host) = playback_project(
+        br#"*top
+[keyconfig role=0 keys=13]
+[lyc id=marker width=4 height=4 color=ffffff]
+[wt0]
+[stop 0=exskip]
+[calllua function=start_debug_skip]
+[wt0]
+[wait time=5000]
+[stop 0=exskip]
+[calllua function=after_exskip]
+[stop]
+[lua]
+trace = ""
+function on_wait_in(e)
+    trace = trace .. "in:" .. tostring(e:getScriptStatus()) .. ";"
+    e:tag{"lyprop", id="marker", left="42"}
+end
+function on_wait_out(e)
+    trace = trace .. "out;"
+end
+function start_debug_skip(e)
+    e:debugSkip{ index = 99999 }
+    skip_status = e:getScriptStatus()
+end
+function on_skip_out(e)
+    trace = trace .. "skipout:" .. tostring(e:getScriptStatus()) .. ";"
+end
+function after_exskip(e)
+    trace = trace .. "after;"
+end
+__engine:setEventHandler{
+    onClickWait = "on_wait_in",
+    onClickWaitOut = "on_wait_out",
+    onDebugSkipOut = "on_skip_out",
+}
+[/lua]
+"#,
+    );
+    drive_playback_boot(&mut session, &mut host);
+
+    let globals = session.interpreter().lua().globals();
+    assert_eq!(globals.get::<String>("trace").unwrap(), "in:1;");
+    assert_eq!(
+        session
+            .scene
+            .as_ref()
+            .unwrap()
+            .save_snapshot()
+            .get("marker")
+            .and_then(|l| l.props.left),
+        Some(42.0),
+        "tags queued by onClickWaitIn must flush without losing the click wait"
+    );
+    assert!(matches!(
+        session.pending_event(),
+        Some(Event::Wait {
+            reason: asb_interpreter::WaitReason::Generic0
+        })
+    ));
+
+    // Click to leave the first click wait; the first Stop:exskip has no active
+    // debugSkip so it advances directly to start_debug_skip, which fast-skips
+    // the second click wait and timed wait, stops at the second Stop:exskip,
+    // fires onDebugSkipOut, and continues to after_exskip.
+    submit_playback_keys(&mut session, epoch, &[(13, true)]);
+    let progress = session
+        .step_queued_frame(playback_frame(2, 20))
+        .unwrap();
+    assert_eq!(progress, ScriptIoProgress::Event);
+    assert_eq!(globals.get::<u8>("skip_status").unwrap(), 4);
+    assert_eq!(
+        globals.get::<String>("trace").unwrap(),
+        "in:1;out;in:4;out;skipout:0;after;"
+    );
+    assert!(matches!(
+        session.pending_event(),
+        Some(Event::Wait {
+            reason: asb_interpreter::WaitReason::Stop { reason: None }
+        })
+    ));
+}

@@ -297,6 +297,15 @@ pub(crate) fn layout_glyphs(
     cfg: &TextLayoutConfig,
     keep_ranges: &[(usize, usize)],
 ) -> Vec<LaidGlyph> {
+    layout_glyphs_with_indent_nest(glyphs, line_width, cfg, keep_ranges).0
+}
+
+fn layout_glyphs_with_indent_nest(
+    glyphs: &[GlyphInfo],
+    line_width: f32,
+    cfg: &TextLayoutConfig,
+    keep_ranges: &[(usize, usize)],
+) -> (Vec<LaidGlyph>, usize) {
     let mut out = vec![LaidGlyph::default(); glyphs.len()];
     let mut line = 0usize;
     let mut line_start = 0usize;
@@ -396,7 +405,7 @@ pub(crate) fn layout_glyphs(
         line += 1;
         line_start = break_at;
     }
-    out
+    (out, indent_stack.len())
 }
 
 impl GlyphTextRenderer {
@@ -1069,6 +1078,56 @@ impl TextRenderer for GlyphTextRenderer {
         }
         let total_height = (last_line as f32 + 1.0) * metrics.line_height;
         Some((overall_width, total_height, last_line_width))
+    }
+
+    fn active_layer_indent_nest(&self) -> usize {
+        let Some(id) = self.state.active_layer.as_deref() else {
+            return 0;
+        };
+        let Some(ly) = self.state.layers.get(id) else {
+            return 0;
+        };
+        if !ly.text_buffer.is_empty() {
+            let lw = if ly.width > 0.0 { ly.width } else { f32::MAX };
+            return layout_glyphs_with_indent_nest(
+                &ly.text_buffer,
+                lw,
+                &self.state.layout,
+                &ly.keep_ranges(),
+            )
+            .1;
+        }
+        // Fallback when no font is loaded yet: compute indent nesting from logical page text.
+        let cfg = &self.state.layout;
+        let mut indent_stack: Vec<char> = Vec::new();
+        let mut chars_in_line = 0usize;
+        for tag in &ly.page_tags {
+            match tag {
+                BacklogTag::LineBreak => {
+                    chars_in_line = 0;
+                }
+                BacklogTag::Text(text) => {
+                    for c in text.chars() {
+                        if c == '\n' {
+                            chars_in_line = 0;
+                            continue;
+                        }
+                        if let Some(close) = cfg.indent_close_for(c) {
+                            let within_range =
+                                cfg.indent_range.is_none_or(|r| chars_in_line < r);
+                            if within_range && (indent_stack.is_empty() || cfg.indent_nest) {
+                                indent_stack.push(close);
+                            }
+                        } else if indent_stack.last().copied() == Some(c) {
+                            indent_stack.pop();
+                        }
+                        chars_in_line += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        indent_stack.len()
     }
 
     fn build_text_commands(
@@ -2187,6 +2246,26 @@ mod tests {
         cfg.indent_nest = true;
         let laid = layout_glyphs(&glyphs(base), 45.0, &cfg, &[]);
         assert_eq!(laid[4].x, 20.0, "nest=1 时应嵌套缩进");
+    }
+
+    #[test]
+    fn active_layer_indent_nest_tracks_open_and_closed_indent_pairs() {
+        let mut renderer = GlyphTextRenderer::new();
+        renderer.font_state_mut().layout.indent_pair = "「」『』".into();
+        renderer.font_state_mut().layout.indent_nest = true;
+        assert_eq!(renderer.active_layer_indent_nest(), 0);
+
+        renderer.font_state_mut().active_layer_mut().text_buffer = glyphs("「hello");
+        assert_eq!(renderer.active_layer_indent_nest(), 1);
+
+        renderer.font_state_mut().active_layer_mut().text_buffer = glyphs("「『nested");
+        assert_eq!(renderer.active_layer_indent_nest(), 2);
+
+        renderer.font_state_mut().active_layer_mut().text_buffer = glyphs("「『nested』");
+        assert_eq!(renderer.active_layer_indent_nest(), 1);
+
+        renderer.font_state_mut().active_layer_mut().text_buffer = glyphs("「『nested』」");
+        assert_eq!(renderer.active_layer_indent_nest(), 0);
     }
 
     // ── rt omitblankline ──

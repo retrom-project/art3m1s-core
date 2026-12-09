@@ -26,6 +26,8 @@ macro_rules! event_handler_struct {
                 let call = ctx
                     .instruction
                     .get("call")
+                    .map(|_| ctx.resolve_param_str("call"))
+                    .transpose()?
                     .and_then(|v| v.parse::<i32>().ok())
                     .unwrap_or(0)
                     != 0;
@@ -41,7 +43,7 @@ macro_rules! event_handler_struct {
                 let mut extra_params = std::collections::HashMap::new();
                 for (k, v) in &ctx.instruction.params {
                     if !known.contains(&k.as_str()) {
-                        extra_params.insert(k.clone(), v.clone());
+                        extra_params.insert(k.clone(), ctx.resolve_value_str(v)?);
                     }
                 }
 
@@ -130,6 +132,8 @@ impl TagHandler for SetOnWindowButtonHandler {
         let call = ctx
             .instruction
             .get("call")
+            .map(|_| ctx.resolve_param_str("call"))
+            .transpose()?
             .and_then(|v| v.parse::<i32>().ok())
             .unwrap_or(0)
             != 0;
@@ -143,14 +147,14 @@ impl TagHandler for SetOnWindowButtonHandler {
         let mut extra_params = std::collections::HashMap::new();
         for (k, v) in &ctx.instruction.params {
             if !known.contains(&k.as_str()) {
-                extra_params.insert(k.clone(), ctx.evaluator().resolve_param_str(v)?);
+                extra_params.insert(k.clone(), ctx.resolve_value_str(v)?);
             }
         }
         // button 值作为索引 key（脚本显式给了 key 时以脚本为准）
         if !extra_params.contains_key("key")
-            && let Some(button) = ctx.instruction.get("button")
+            && let Some(button) = extra_params.get("button").cloned()
         {
-            extra_params.insert("key".to_string(), button.to_string());
+            extra_params.insert("key".to_string(), button);
         }
 
         Ok(TagResult::Emit(Event::SetEventHandler {
@@ -176,7 +180,8 @@ impl TagHandler for DelOnWindowButtonHandler {
             .instruction
             .get("button")
             .or_else(|| ctx.instruction.get("key"))
-            .map(String::from);
+            .map(|v| ctx.resolve_value_str(v))
+            .transpose()?;
         Ok(TagResult::Emit(Event::DelEventHandler {
             event_name: "windowbutton".to_string(),
             key,
@@ -210,6 +215,7 @@ mod tests {
             current_line: 0,
             instruction: &instruction,
             get_script: &get_script,
+            params_resolved: false,
         };
         handler.execute(&mut ctx).unwrap()
     }
@@ -264,6 +270,7 @@ mod tests {
             current_line: 0,
             instruction: &instruction,
             get_script: &get_script,
+            params_resolved: false,
         };
         let TagResult::Emit(Event::SetEventHandler {
             file,
@@ -276,7 +283,7 @@ mod tests {
         };
         assert_eq!(file.as_deref(), Some("system/title.iet"));
         assert_eq!(label.as_deref(), Some("return_title"));
-        assert_eq!(extra_params.get("key").map(String::as_str), Some("$t.key"));
+        assert_eq!(extra_params.get("key").map(String::as_str), Some("27"));
     }
 
     #[test]

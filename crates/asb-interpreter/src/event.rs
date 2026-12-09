@@ -470,6 +470,7 @@ pub enum Event {
         delete: bool,
         handler_file: Option<String>,
         handler_label: Option<String>,
+        handler_call: bool,
         handler_handler: Option<String>,
         /// `function` 等由完成回调原样接收的脚本自定义参数。
         extra_params: std::collections::HashMap<String, String>,

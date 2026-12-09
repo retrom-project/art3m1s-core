@@ -23,9 +23,13 @@ impl TagHandler for LytweenHandler {
         let from = resolve_opt("from")?;
         let to = resolve_opt("to")?;
         let ease = resolve_opt("ease")?;
-        let time = resolve_opt("time")?.and_then(|s| s.parse::<u64>().ok());
+        let time = resolve_opt("time")?
+            .or(resolve_opt("msec")?)
+            .and_then(|s| s.parse::<u64>().ok());
         let delay = resolve_opt("delay")?.and_then(|s| s.parse::<u64>().ok());
-        let loop_count = resolve_opt("loop")?.and_then(|s| s.parse::<i32>().ok());
+        let loop_count = resolve_opt("loop")?
+            .or(resolve_opt("repeat")?)
+            .and_then(|s| s.parse::<i32>().ok());
         let yoyo = resolve_opt("yoyo")?.and_then(|s| s.parse::<i32>().ok());
         let loop_delay = resolve_opt("loopdelay")?.and_then(|s| s.parse::<u64>().ok());
         let sync = resolve_opt("sync")?
@@ -38,6 +42,10 @@ impl TagHandler for LytweenHandler {
             != 0;
         let handler_file = resolve_opt("file")?;
         let handler_label = resolve_opt("label")?;
+        let handler_call = resolve_opt("call")?
+            .and_then(|s| s.parse::<i32>().ok())
+            .unwrap_or(0)
+            != 0;
         let handler_handler = resolve_opt("handler")?;
         let known = [
             "id",
@@ -46,23 +54,25 @@ impl TagHandler for LytweenHandler {
             "to",
             "ease",
             "time",
+            "msec",
             "delay",
             "loop",
+            "repeat",
             "yoyo",
             "loopdelay",
             "sync",
             "delete",
             "file",
             "label",
+            "call",
             "handler",
         ];
-        let extra_params = ctx
-            .instruction
-            .params
-            .iter()
-            .filter(|(key, _)| !known.contains(&key.as_str()))
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
+        let mut extra_params = HashMap::new();
+        for (key, value) in &ctx.instruction.params {
+            if !known.contains(&key.as_str()) {
+                extra_params.insert(key.clone(), ctx.resolve_value_str(value)?);
+            }
+        }
 
         Ok(TagResult::Emit(Event::LayerTween {
             id,
@@ -79,6 +89,7 @@ impl TagHandler for LytweenHandler {
             delete,
             handler_file,
             handler_label,
+            handler_call,
             handler_handler,
             extra_params,
         }))
@@ -134,6 +145,8 @@ impl TagHandler for LyeventHandler {
         let call = ctx
             .instruction
             .get("call")
+            .map(|_| ctx.resolve_param_str("call"))
+            .transpose()?
             .and_then(|s| s.parse::<i32>().ok())
             .unwrap_or(0)
             != 0;
@@ -145,6 +158,8 @@ impl TagHandler for LyeventHandler {
         let penetration = ctx
             .instruction
             .get("penetration")
+            .map(|_| ctx.resolve_param_str("penetration"))
+            .transpose()?
             .and_then(|s| s.parse::<i32>().ok())
             .unwrap_or(0)
             != 0;
@@ -165,7 +180,7 @@ impl TagHandler for LyeventHandler {
         let mut base_extra_params = std::collections::HashMap::new();
         for (k, v) in ctx.instruction.params.iter() {
             if !known.contains(&k.as_str()) {
-                base_extra_params.insert(k.clone(), v.clone());
+                base_extra_params.insert(k.clone(), ctx.resolve_value_str(v)?);
             }
         }
 
@@ -208,6 +223,8 @@ fn emit_legacy_lyevent(
     let call = ctx
         .instruction
         .get("call")
+        .map(|_| ctx.resolve_param_str("call"))
+        .transpose()?
         .and_then(|s| s.parse::<i32>().ok())
         .unwrap_or(0)
         != 0;
@@ -219,6 +236,8 @@ fn emit_legacy_lyevent(
     let penetration = ctx
         .instruction
         .get("penetration")
+        .map(|_| ctx.resolve_param_str("penetration"))
+        .transpose()?
         .and_then(|s| s.parse::<i32>().ok())
         .unwrap_or(0)
         != 0;
@@ -227,7 +246,7 @@ fn emit_legacy_lyevent(
     let mut extra_params = std::collections::HashMap::new();
     for (k, v) in ctx.instruction.params.iter() {
         if !known.contains(&k.as_str()) {
-            extra_params.insert(k.clone(), v.clone());
+            extra_params.insert(k.clone(), ctx.resolve_value_str(v)?);
         }
     }
 
@@ -315,10 +334,14 @@ impl TagHandler for LyeditHandler {
         let left = ctx
             .instruction
             .get("left")
+            .map(|_| ctx.resolve_param_str("left"))
+            .transpose()?
             .and_then(|s| s.parse::<i32>().ok());
         let top = ctx
             .instruction
             .get("top")
+            .map(|_| ctx.resolve_param_str("top"))
+            .transpose()?
             .and_then(|s| s.parse::<i32>().ok());
 
         Ok(TagResult::Emit(Event::LayerEdit {
@@ -376,6 +399,7 @@ mod tests {
             current_line: 0,
             instruction: &instruction,
             get_script: &get_script,
+            params_resolved: false,
         };
 
         let TagResult::Emit(Event::LayerEventHandler {
@@ -459,6 +483,7 @@ mod tests {
             current_line: 0,
             instruction: &instruction,
             get_script: &get_script,
+            params_resolved: false,
         };
 
         let TagResult::Emit(Event::LayerDrag { id }) = LydragHandler.execute(&mut ctx).unwrap()
@@ -546,6 +571,7 @@ mod tests {
             current_line: 0,
             instruction: &instruction,
             get_script: &get_script,
+            params_resolved: false,
         };
 
         let TagResult::Emit(Event::LayerTween { id, to, time, .. }) =
@@ -583,6 +609,7 @@ mod tests {
             current_line: 0,
             instruction: &instruction,
             get_script: &get_script,
+            params_resolved: false,
         };
         let TagResult::Emit(Event::LayerEventHandler {
             id,
@@ -597,7 +624,7 @@ mod tests {
         assert_eq!(handler.as_deref(), Some("calllua"));
         assert_eq!(
             extra_params.get("function").map(String::as_str),
-            Some("$t.callback")
+            Some("button_click")
         );
     }
 
@@ -621,6 +648,7 @@ mod tests {
             current_line: 0,
             instruction: &instruction,
             get_script: &get_script,
+            params_resolved: false,
         };
         handler.execute(&mut ctx).unwrap()
     }
@@ -644,6 +672,7 @@ mod tests {
             current_line: 0,
             instruction: &instruction,
             get_script: &get_script,
+            params_resolved: false,
         };
         handler.execute(&mut ctx).unwrap()
     }
@@ -833,10 +862,14 @@ impl TagHandler for AnimeHandler {
         let time = ctx
             .instruction
             .get("time")
+            .map(|_| ctx.resolve_param_str("time"))
+            .transpose()?
             .and_then(|s| s.parse::<u64>().ok());
         let loop_count = ctx
             .instruction
             .get("loop")
+            .map(|_| ctx.resolve_param_str("loop"))
+            .transpose()?
             .and_then(|s| s.parse::<i32>().ok());
 
         let mut props = HashMap::new();
@@ -859,7 +892,7 @@ impl TagHandler for AnimeHandler {
             "visible",
         ] {
             if let Some(val) = ctx.instruction.get(key) {
-                props.insert(key.to_string(), val.to_string());
+                props.insert(key.to_string(), ctx.resolve_value_str(val)?);
             }
         }
 
@@ -890,11 +923,15 @@ impl TagHandler for VideoHandler {
         let skip = ctx
             .instruction
             .get("skip")
+            .map(|_| ctx.resolve_param_str("skip"))
+            .transpose()?
             .and_then(|s| s.parse::<i32>().ok())
             .unwrap_or(1);
         let loop_play = ctx
             .instruction
             .get("loop")
+            .map(|_| ctx.resolve_param_str("loop"))
+            .transpose()?
             .and_then(|s| s.parse::<i32>().ok())
             .unwrap_or(0)
             != 0;
@@ -902,12 +939,16 @@ impl TagHandler for VideoHandler {
         let delay_margin_ms = ctx
             .instruction
             .get("delaymargin")
+            .map(|_| ctx.resolve_param_str("delaymargin"))
+            .transpose()?
             .and_then(|s| s.parse::<i32>().ok())
             .filter(|v| *v >= 0);
         // mode：仅 Windows 全屏（0=VMR-7/1=VMR-9/2=EVR），其它平台由消费端忽略
         let mode = ctx
             .instruction
             .get("mode")
+            .map(|_| ctx.resolve_param_str("mode"))
+            .transpose()?
             .and_then(|s| s.parse::<i32>().ok());
 
         Ok(TagResult::Emit(Event::VideoPlay {
@@ -934,15 +975,29 @@ impl TagHandler for SetOnVideofinishHandler {
             }
             None => None,
         };
-        let file = ctx.instruction.get("file").map(|s| s.to_string());
-        let label = ctx.instruction.get("label").map(|s| s.to_string());
+        let file = ctx
+            .instruction
+            .get("file")
+            .map(|_| ctx.resolve_param_str("file"))
+            .transpose()?;
+        let label = ctx
+            .instruction
+            .get("label")
+            .map(|_| ctx.resolve_param_str("label"))
+            .transpose()?;
         let call = ctx
             .instruction
             .get("call")
+            .map(|_| ctx.resolve_param_str("call"))
+            .transpose()?
             .and_then(|s| s.parse::<i32>().ok())
             .unwrap_or(0)
             != 0;
-        let handler = ctx.instruction.get("handler").map(|s| s.to_string());
+        let handler = ctx
+            .instruction
+            .get("handler")
+            .map(|_| ctx.resolve_param_str("handler"))
+            .transpose()?;
 
         Ok(TagResult::Emit(Event::VideoFinishHandler {
             id,
@@ -979,20 +1034,32 @@ impl TagHandler for TransHandler {
         let trans_type = ctx
             .instruction
             .get("type")
+            .map(|_| ctx.resolve_param_str("type"))
+            .transpose()?
             .and_then(|s| s.parse::<i32>().ok())
             .unwrap_or(1);
         let time = ctx
             .instruction
             .get("time")
+            .map(|_| ctx.resolve_param_str("time"))
+            .transpose()?
             .and_then(|s| s.parse::<u64>().ok());
-        let rule = ctx.instruction.get("rule").map(|s| s.to_string());
+        let rule = ctx
+            .instruction
+            .get("rule")
+            .map(|_| ctx.resolve_param_str("rule"))
+            .transpose()?;
         let vague = ctx
             .instruction
             .get("vague")
+            .map(|_| ctx.resolve_param_str("vague"))
+            .transpose()?
             .and_then(|s| s.parse::<i32>().ok());
         let input = ctx
             .instruction
             .get("input")
+            .map(|_| ctx.resolve_param_str("input"))
+            .transpose()?
             .and_then(|s| s.parse::<i32>().ok())
             .unwrap_or(1);
 
@@ -1029,14 +1096,18 @@ pub struct SavessHandler;
 
 impl TagHandler for SavessHandler {
     fn execute(&self, ctx: &mut ExecutionContext<'_>) -> Result<TagResult> {
-        let file = ctx.instruction.get("file").unwrap_or("").to_string();
+        let file = ctx.resolve_param_str("file")?;
         let width = ctx
             .instruction
             .get("width")
+            .map(|_| ctx.resolve_param_str("width"))
+            .transpose()?
             .and_then(|value| value.parse::<u32>().ok());
         let height = ctx
             .instruction
             .get("height")
+            .map(|_| ctx.resolve_param_str("height"))
+            .transpose()?
             .and_then(|value| value.parse::<u32>().ok());
         Ok(TagResult::Emit(Event::SaveScreenshot {
             file,
@@ -1054,10 +1125,16 @@ impl TagHandler for RclickHandler {
         let allow = ctx
             .instruction
             .get("allow")
+            .map(|_| ctx.resolve_param_str("allow"))
+            .transpose()?
             .and_then(|s| s.parse::<i32>().ok())
             .unwrap_or(1)
             != 0;
-        let file = ctx.instruction.get("file").map(|s| s.to_string());
+        let file = ctx
+            .instruction
+            .get("file")
+            .map(|_| ctx.resolve_param_str("file"))
+            .transpose()?;
 
         Ok(TagResult::Emit(Event::RightClickConfig { allow, file }))
     }
@@ -1068,7 +1145,7 @@ pub struct MacrodelHandler;
 
 impl TagHandler for MacrodelHandler {
     fn execute(&self, ctx: &mut ExecutionContext<'_>) -> Result<TagResult> {
-        let file = ctx.instruction.get("file").unwrap_or("").to_string();
+        let file = ctx.resolve_param_str("file")?;
         Ok(TagResult::Emit(Event::MacroDel { file }))
     }
 }

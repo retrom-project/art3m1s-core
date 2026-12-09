@@ -90,19 +90,19 @@ impl TagHandler for LycHandler {
         let mut properties = HashMap::new();
         if let Some(mask) = ctx.instruction.get("mask") {
             // mask 是路径，保留字符串形态
-            properties.insert("mask".to_string(), mask.to_string());
+            properties.insert("mask".to_string(), ctx.resolve_value_str(mask)?);
         }
         if let Some(width) = ctx.instruction.get("width") {
-            let v = ctx.evaluator().resolve_param(width)?.as_string();
+            let v = ctx.resolve_value_str(width)?;
             properties.insert("width".to_string(), v);
         }
         if let Some(height) = ctx.instruction.get("height") {
-            let v = ctx.evaluator().resolve_param(height)?.as_string();
+            let v = ctx.resolve_value_str(height)?;
             properties.insert("height".to_string(), v);
         }
         if let Some(color) = ctx.instruction.get("color") {
             // color 是 RRGGBB / AARRGGBB 十六进制串，保留字符串形态
-            properties.insert("color".to_string(), color.to_string());
+            properties.insert("color".to_string(), ctx.resolve_value_str(color)?);
         }
 
         let create = Event::Layer(LayerEvent::Create {
@@ -131,6 +131,8 @@ impl TagHandler for Lyc2Handler {
         let alpha = ctx
             .instruction
             .get("alpha")
+            .map(|_| ctx.resolve_param_str("alpha"))
+            .transpose()?
             .and_then(|v| v.parse::<u8>().ok());
 
         Ok(TagResult::Emit(Event::Layer(LayerEvent::Create2 {
@@ -163,9 +165,8 @@ impl TagHandler for LypropHandler {
         let mut properties = HashMap::new();
         for (key, value) in &ctx.instruction.params {
             if key != "id" {
-                // 解析表达式
-                let resolved = ctx.evaluator().resolve_param(value)?;
-                properties.insert(key.clone(), resolved.as_string());
+                let resolved = ctx.resolve_value_str(value)?;
+                properties.insert(key.clone(), resolved);
             }
         }
 
@@ -250,6 +251,7 @@ mod tests {
             current_line: 0,
             instruction: &instruction,
             get_script: &get_script,
+            params_resolved: false,
         };
         handler.execute(&mut ctx).unwrap()
     }
@@ -350,6 +352,7 @@ mod tests {
             current_line: 0,
             instruction: &instruction,
             get_script: &get_script,
+            params_resolved: false,
         };
 
         let TagResult::Emit(Event::ShaderLoad { id, file }) =
