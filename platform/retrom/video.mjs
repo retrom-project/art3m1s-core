@@ -30,6 +30,22 @@ function stripExtension(key) {
   return dot > slash ? key.slice(0, dot) : key;
 }
 
+export function deriveMaskVideoKey(rawKey) {
+  const norm = normalizeVfsKey(rawKey);
+  if (!norm) return null;
+  const stem = stripExtension(norm);
+  if (!stem || stem.endsWith("_m")) return null;
+  const ext = norm.slice(stem.length);
+  return `${stem}_m${ext}`;
+}
+
+export function applyVideoAlphaMask(rgba, maskRgba) {
+  const len = Math.min(rgba.length, maskRgba.length);
+  for (let i = 0; i + 3 < len; i += 4) {
+    rgba[i + 3] = (77 * maskRgba[i] + 150 * maskRgba[i + 1] + 29 * maskRgba[i + 2]) >> 8;
+  }
+}
+
 export function buildProvenanceIndex(json) {
   const exact = new Map();
   const byStem = new Map();
@@ -122,7 +138,13 @@ export function createVideoHost(vfs, canvas, reportStatus, submitVideoFrame) {
       entry.video.src = "";
       entry.video.remove();
     }
+    if (entry.maskVideo) {
+      try { entry.maskVideo.pause(); } catch {}
+      entry.maskVideo.src = "";
+      entry.maskVideo.remove();
+    }
     if (entry.objectUrl) URL.revokeObjectURL(entry.objectUrl);
+    if (entry.maskObjectUrl) URL.revokeObjectURL(entry.maskObjectUrl);
     if (status !== null && !entry.terminalSent) {
       entry.terminalSent = true;
       reportStatus(entry.epoch, entry.playbackId, status);
@@ -169,9 +191,18 @@ export function createVideoHost(vfs, canvas, reportStatus, submitVideoFrame) {
       return;
     }
 
+    const maskKey = isLayer ? deriveMaskVideoKey(cmd.key) : null;
+    const maskSource = maskKey ? resolvePlayableVideo(maskKey, provenance, vfs, canPlayType) : null;
+
     let bytes;
+    let maskBytes = null;
     try {
-      bytes = await vfs.readAll(source.key, MAX_VIDEO_BYTES);
+      const [mainData, maskData] = await Promise.all([
+        vfs.readAll(source.key, MAX_VIDEO_BYTES),
+        maskSource ? vfs.readAll(maskSource.key, MAX_VIDEO_BYTES).catch(() => null) : Promise.resolve(null),
+      ]);
+      bytes = mainData;
+      maskBytes = maskData && maskData.byteLength ? maskData : null;
     } catch {
       reportStatus(epoch, playbackId, STATUS_FAILED);
       return;
@@ -193,6 +224,20 @@ export function createVideoHost(vfs, canvas, reportStatus, submitVideoFrame) {
     video.muted = isLayer;
     video.volume = hostVolume;
 
+    let maskObjectUrl = null;
+    let maskVideo = null;
+    if (maskBytes && maskSource) {
+      maskObjectUrl = URL.createObjectURL(new Blob([maskBytes], {type: maskSource.mime}));
+      maskVideo = doc.createElement("video");
+      maskVideo.src = maskObjectUrl;
+      maskVideo.loop = Boolean(cmd.loop);
+      maskVideo.playsInline = true;
+      maskVideo.setAttribute("playsinline", "");
+      maskVideo.setAttribute("webkit-playsinline", "");
+      maskVideo.preload = "auto";
+      maskVideo.muted = true;
+    }
+
     const entry = {
       epoch,
       playbackId,
@@ -201,14 +246,20 @@ export function createVideoHost(vfs, canvas, reportStatus, submitVideoFrame) {
       skip: Number(cmd.skip) || 0,
       video,
       objectUrl,
+      maskVideo,
+      maskObjectUrl,
+      maskFailed: false,
       win: doc.defaultView,
       keyListener: null,
       rafId: null,
       frameId: 0,
+      lastSubmittedTime: -1,
       stopped: false,
       terminalSent: false,
       scratchCanvas: null,
       scratchCtx: null,
+      maskCanvas: null,
+      maskCtx: null,
     };
     active.set(idKey, entry);
 
@@ -242,24 +293,52 @@ export function createVideoHost(vfs, canvas, reportStatus, submitVideoFrame) {
     const pumpLayerFrame = () => {
       if (entry.stopped || active.get(idKey) !== entry) return;
       if (!paused && video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
-        const w = video.videoWidth;
-        const h = video.videoHeight;
-        if (!entry.scratchCanvas) {
-          entry.scratchCanvas = doc.createElement("canvas");
-          entry.scratchCtx = entry.scratchCanvas.getContext("2d", {willReadFrequently: true});
+        const useMask = Boolean(entry.maskVideo && !entry.maskFailed);
+        if (useMask && entry.maskVideo.readyState < 2) {
+          entry.rafId = requestAnimationFrame(pumpLayerFrame);
+          return;
         }
-        if (entry.scratchCanvas.width !== w || entry.scratchCanvas.height !== h) {
-          entry.scratchCanvas.width = w;
-          entry.scratchCanvas.height = h;
+        const curTime = video.currentTime;
+        if (curTime !== entry.lastSubmittedTime) {
+          if (useMask && Math.abs(entry.maskVideo.currentTime - curTime) > 0.1) {
+            try { entry.maskVideo.currentTime = curTime; } catch {}
+          }
+          const w = video.videoWidth;
+          const h = video.videoHeight;
+          if (!entry.scratchCanvas) {
+            entry.scratchCanvas = doc.createElement("canvas");
+            entry.scratchCtx = entry.scratchCanvas.getContext("2d", {willReadFrequently: true});
+          }
+          if (entry.scratchCanvas.width !== w || entry.scratchCanvas.height !== h) {
+            entry.scratchCanvas.width = w;
+            entry.scratchCanvas.height = h;
+          }
+          entry.scratchCtx.drawImage(video, 0, 0, w, h);
+          const img = entry.scratchCtx.getImageData(0, 0, w, h);
+          if (useMask && entry.maskVideo.videoWidth > 0 && entry.maskVideo.videoHeight > 0) {
+            if (!entry.maskCanvas) {
+              entry.maskCanvas = doc.createElement("canvas");
+              entry.maskCtx = entry.maskCanvas.getContext("2d", {willReadFrequently: true});
+            }
+            if (entry.maskCanvas.width !== w || entry.maskCanvas.height !== h) {
+              entry.maskCanvas.width = w;
+              entry.maskCanvas.height = h;
+            }
+            entry.maskCtx.drawImage(entry.maskVideo, 0, 0, w, h);
+            const maskImg = entry.maskCtx.getImageData(0, 0, w, h);
+            applyVideoAlphaMask(img.data, maskImg.data);
+          }
+          entry.lastSubmittedTime = curTime;
+          entry.frameId++;
+          submitVideoFrame(epoch, playbackId, entry.frameId, w, h, new Uint8Array(img.data.buffer));
         }
-        entry.scratchCtx.drawImage(video, 0, 0, w, h);
-        const img = entry.scratchCtx.getImageData(0, 0, w, h);
-        entry.frameId++;
-        submitVideoFrame(epoch, playbackId, entry.frameId, w, h, new Uint8Array(img.data.buffer));
       }
       entry.rafId = requestAnimationFrame(pumpLayerFrame);
     };
 
+    if (entry.maskVideo) {
+      entry.maskVideo.onerror = () => { entry.maskFailed = true; };
+    }
     video.onplaying = () => {
       if (entry.stopped) return;
       reportStatus(epoch, playbackId, STATUS_STARTED);
@@ -273,6 +352,10 @@ export function createVideoHost(vfs, canvas, reportStatus, submitVideoFrame) {
     video.onerror = () => {
       if (!entry.stopped) cleanupEntry(idKey, STATUS_FAILED);
     };
+
+    if (entry.maskVideo) {
+      void entry.maskVideo.play().catch(() => { entry.maskFailed = true; });
+    }
 
     try {
       await video.play();
@@ -320,6 +403,9 @@ export function createVideoHost(vfs, canvas, reportStatus, submitVideoFrame) {
       if (entry.video) {
         try { entry.video.pause(); } catch {}
       }
+      if (entry.maskVideo) {
+        try { entry.maskVideo.pause(); } catch {}
+      }
     }
   };
 
@@ -328,6 +414,9 @@ export function createVideoHost(vfs, canvas, reportStatus, submitVideoFrame) {
     for (const entry of active.values()) {
       if (entry.video) {
         void entry.video.play().catch(() => {});
+      }
+      if (entry.maskVideo && !entry.maskFailed) {
+        void entry.maskVideo.play().catch(() => { entry.maskFailed = true; });
       }
     }
   };
