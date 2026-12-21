@@ -7741,3 +7741,72 @@ end
         Some(true)
     );
 }
+
+#[test]
+fn dialog_textfield_falls_back_to_message_when_target_variable_is_unset() {
+    use crate::host::runtime;
+
+    let mut host = MemoryHost::default();
+    host.asset(
+        "boot.iet",
+        br#"*top
+[dialog title=Name message=DefaultName textfield=myname textfieldsize=7]
+[caption data="$myname"]
+[stop]
+"#,
+    );
+    let handle = runtime::create(0, TransportLimits::default(), 4096).unwrap();
+    runtime::open_project(
+        handle,
+        b"[WINDOWS]\nWIDTH=320\nHEIGHT=200\nBOOT=boot.iet\n",
+        "windows",
+        None,
+    )
+    .unwrap();
+    let frame = playback_frame(1, 0);
+    let poll = || {
+        let mut bytes = vec![0; 4096];
+        let polled = runtime::poll_events(handle, &mut bytes).unwrap();
+        bytes.truncate(polled.written_bytes);
+        bytes
+    };
+    let _ = poll();
+    let dialog_req = loop {
+        let progress = runtime::step(handle, frame).unwrap();
+        let bytes = poll();
+        let reqs = decode_requests(&bytes);
+        if let Some(pos) = reqs.iter().position(|r| r.identity.service == UI_DIALOG) {
+            break reqs.into_iter().nth(pos).unwrap();
+        }
+        assert!(matches!(
+            progress,
+            ScriptIoProgress::Waiting | ScriptIoProgress::WouldBlock
+        ));
+        for req in reqs {
+            runtime::submit_replies(handle, &[host.complete(&req)]).unwrap();
+        }
+    };
+    assert_eq!(dialog_req.metadata["initial_text"], "DefaultName");
+    assert_eq!(dialog_req.metadata["message"], "DefaultName");
+    assert_eq!(dialog_req.metadata["max_characters"], "7");
+    runtime::submit_replies(
+        handle,
+        &[HostReply {
+            identity: dialog_req.identity,
+            body: MessageBody::new(
+                json!({"status":"ok","accepted":true,"text":"DefaultName"}).to_string(),
+                vec![],
+            )
+            .unwrap(),
+        }],
+    )
+    .unwrap();
+    assert_eq!(
+        runtime::step(handle, frame).unwrap(),
+        ScriptIoProgress::Event
+    );
+    let bytes = poll();
+    let meta: Value = serde_json::from_slice(&bytes[64..]).unwrap();
+    assert_eq!(meta["text"], "Default");
+    runtime::destroy(handle).unwrap();
+}

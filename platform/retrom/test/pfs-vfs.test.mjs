@@ -127,3 +127,24 @@ test("pfs-vfs treats 0-byte patch and loose overlays shadowing base entries as d
   assert.equal(vfs.stat("system/extend/drm.lua").found, false);
   assert.equal(vfs.stat("keep.txt").found, true);
 });
+
+test("pfs-vfs exposes archive container files themselves for file_exists probes", async () => {
+  const enc = new TextEncoder();
+  const base = buildPfs("pf8", [
+    {name: "scenario/main/a01.txt", bytes: enc.encode("main")},
+  ]);
+  const patch = buildPfs("pf8", [
+    {name: "scenario/main/a01.txt", bytes: enc.encode("patched")},
+  ]);
+  const map = new Map([
+    ["root.pfs", base],
+    ["root.pfs.999", patch],
+  ]);
+  const files = [...map.entries()].map(([path, bytes]) => ({path, sizeBytes: bytes.length}));
+  const vfs = await openPfsVfs(files, async (p, o, l) => map.get(p).subarray(o, o + l));
+  assert.equal(vfs.stat("root.pfs").found, true);
+  assert.equal(vfs.stat("ROOT.PFS").size, base.length);
+  assert.equal(vfs.stat("root.pfs.999").found, true);
+  assert.equal(vfs.stat("missing.pfs").found, false);
+  assert.equal(new TextDecoder().decode(await vfs.readAll("scenario/main/a01.txt")), "patched");
+});

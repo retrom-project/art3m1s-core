@@ -65,10 +65,16 @@ impl ScriptIoSession {
                 let (accepted, text) = if self.dialogs_enabled {
                     if self.dialog_request.is_none() {
                         let initial_text = textfield.as_deref().map(|name| {
-                            self.interpreter
+                            let current = self
+                                .interpreter
                                 .get_variable(name)
                                 .map(|value| value.as_string())
-                                .unwrap_or_default()
+                                .unwrap_or_default();
+                            if current.is_empty() && !message.is_empty() {
+                                message.clone()
+                            } else {
+                                current
+                            }
                         });
                         let body = MessageBody::new(
                             json!({"title": title, "message": message, "allow_cancel": varname.is_some(),
