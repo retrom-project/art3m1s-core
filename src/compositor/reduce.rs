@@ -198,7 +198,26 @@ impl Compositor {
     pub(crate) fn restore_host_snapshot(&mut self, mut scene: Scene) {
         self.reset_for_load();
         if let Some(clock_ms) = scene.host_clock_ms.take() {
-            self.clock_ms = clock_ms;
+            if clock_ms >= u64::MAX / 2 {
+                // Recover cleanly from older saves written with a saturated
+                // compositor clock (e.g. u64::MAX after an engine reset).
+                self.clock_ms = 0;
+                let ids: Vec<String> = scene
+                    .all_layers()
+                    .map(|layer| layer.id.clone())
+                    .collect();
+                for id in ids {
+                    if let Some(layer) = scene.get_mut(&id) {
+                        for tween in &mut layer.tweens {
+                            if tween.start_ms >= u64::MAX / 2 {
+                                tween.start_ms = 0;
+                            }
+                        }
+                    }
+                }
+            } else {
+                self.clock_ms = clock_ms;
+            }
         }
         let max_set = scene
             .all_layers()
@@ -277,6 +296,8 @@ impl Compositor {
     /// `reset_for_load` and intentionally preserves those handlers.
     pub fn reset_for_engine(&mut self) {
         self.reset_for_load();
+        self.clock_ms = 0;
+        self.next_tween_set_id = 1;
         self.input_handlers.clear();
     }
 
@@ -2133,5 +2154,21 @@ mod tests {
         assert_eq!(set_handlers.len(), 1);
         assert!(set_handlers[0].call);
         assert_eq!(set_handlers[0].label.as_deref(), Some("set_done"));
+    }
+
+    #[test]
+    fn reset_for_engine_zeroes_clock_and_restore_recovers_saturated_clock() {
+        let mut c = Compositor::new();
+        c.advance(6_000);
+        assert_eq!(c.clock_ms(), 6_000);
+        c.reset_for_engine();
+        assert_eq!(c.clock_ms(), 0);
+
+        let mut poisoned = Scene::new();
+        poisoned.host_clock_ms = Some(u64::MAX);
+        c.restore_host_snapshot(poisoned);
+        assert_eq!(c.clock_ms(), 0);
+        c.advance(50);
+        assert_eq!(c.clock_ms(), 50);
     }
 }

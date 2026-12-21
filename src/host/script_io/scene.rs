@@ -697,7 +697,7 @@ impl SceneIo {
             .saturating_add((monotonic_ns - origin) / 1_000_000);
         let completed: Vec<TweenHandler> = {
             let mut scene = self.scene.lock().unwrap();
-            let delta_ms = elapsed_ms - scene.compositor.clock_ms();
+            let delta_ms = elapsed_ms.saturating_sub(scene.compositor.clock_ms());
             scene.dirty |= scene.compositor.advance(delta_ms);
             scene.dirty |= scene.text.advance(delta_ms);
             scene.dirty |= scene.emote.advance(delta_ms);

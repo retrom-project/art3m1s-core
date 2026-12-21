@@ -7810,3 +7810,67 @@ fn dialog_textfield_falls_back_to_message_when_target_variable_is_unset() {
     assert_eq!(meta["text"], "Default");
     runtime::destroy(handle).unwrap();
 }
+
+#[test]
+fn engine_reset_resets_compositor_clock_so_post_reset_saves_advance_text_reveal() {
+    let (mut session, epoch, mut host) = playback_project(
+        br#"*top
+[jump cond="$g.restarted==1" label=after_reset]
+[wait time=500 input=0]
+[var name=g.restarted data=1]
+[reset]
+*after_reset
+[chgmsg id=adv layered=1]
+[scetween mode=init type=in]
+[scetween mode=add type=in param=alpha ease=none time=0 delay=20 diff=-255]
+[print data="HelloWorld"]
+[save file=slot1.dat]
+[stop]
+"#,
+    );
+    session.set_default_font(epoch, &test_font()).unwrap();
+    let mut frame_id = 1u64;
+    let mut now_ms = 0u64;
+    let step_to_event = |session: &mut ScriptIoSession,
+                         host: &mut MemoryHost,
+                         fid: &mut u64,
+                         ms: &mut u64,
+                         dt: u64| {
+        *fid += 1;
+        *ms += dt;
+        let frame = playback_frame(*fid, *ms);
+        for _ in 0..8192 {
+            let progress = session.step_queued_frame(frame).unwrap();
+            let mut buf = vec![0; 65536];
+            let polled = session.poll_events(&mut buf);
+            buf.truncate(polled.written_bytes);
+            for req in decode_requests(&buf) {
+                session.submit_replies(&[host.complete(&req)]).unwrap();
+            }
+            if matches!(
+                progress,
+                ScriptIoProgress::Event | ScriptIoProgress::Completed
+            ) {
+                break;
+            }
+        }
+    };
+    // Run past the 500ms wait -> [reset] -> *after_reset -> [save file=slot1.dat] -> [stop]
+    for _ in 0..25 {
+        step_to_event(&mut session, &mut host, &mut frame_id, &mut now_ms, 50);
+    }
+    let (_, saved_bytes) = host
+        .files
+        .get(&("save".into(), "slot1.dat".into()))
+        .expect("slot1.dat must be saved");
+    let saved_json: Value = serde_json::from_slice(saved_bytes).unwrap();
+    let saved_clock = saved_json["scene"]["host_clock_ms"].as_u64().unwrap();
+    assert!(
+        saved_clock < 10_000,
+        "post-reset saved host_clock_ms must be sane, got {saved_clock}"
+    );
+    assert!(
+        session.scene.as_ref().unwrap().text_revealed(),
+        "scetween typewriter must advance and complete after [reset]"
+    );
+}
