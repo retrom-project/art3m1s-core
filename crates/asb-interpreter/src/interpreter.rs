@@ -2215,7 +2215,7 @@ impl Interpreter {
                 info.insert("time".to_string(), deadline.to_string());
             }
             // scenario=1 等待文本出现缓动；2 等待消失缓动。
-            WR::ScenarioTween { mode } => match mode {
+            WR::ScenarioTween { mode, .. } => match mode {
                 1 => {
                     info.insert("textTween".to_string(), "1".to_string());
                 }
@@ -2634,10 +2634,14 @@ impl Interpreter {
                     .unwrap_or(0)
             };
             let scenario = parse_int("scenario") as i32;
+            let input = parse_int("input") as i32;
             let video = resolved_instruction.get("video").unwrap_or("").to_string();
             let se = resolved_instruction.get("se").unwrap_or("").to_string();
             let reason = if scenario != 0 {
-                crate::event::WaitReason::ScenarioTween { mode: scenario }
+                crate::event::WaitReason::ScenarioTween {
+                    mode: scenario,
+                    input,
+                }
             } else if !video.is_empty() {
                 crate::event::WaitReason::VideoLayer { id: video }
             } else if !se.is_empty() {
@@ -2649,7 +2653,6 @@ impl Interpreter {
                 // scenario=0 且 se/video 为空串：回退为普通计时等待
                 // （与 WaitHandler 行为一致）。
                 let milliseconds = parse_int("time").max(0) as u64;
-                let input = parse_int("input") as i32;
                 crate::event::WaitReason::Timed {
                     milliseconds,
                     input,
@@ -3596,12 +3599,27 @@ impl Interpreter {
 
     /// Take all currently queued tags (both immediate and deferred) and reset
     /// the immediate tag prefix counter.
+    pub fn queued_tag_count(&self) -> usize {
+        self.engine_ctx.lock().unwrap().tag_queue.len()
+    }
+
     pub fn take_queued_tags(
         &mut self,
     ) -> Vec<(String, std::collections::HashMap<String, String>)> {
         let mut ctx = self.engine_ctx.lock().unwrap();
         ctx.immediate_tag_count = 0;
         std::mem::take(&mut ctx.tag_queue)
+    }
+
+    pub fn take_queued_tags_from(
+        &mut self,
+        start: usize,
+    ) -> Vec<(String, std::collections::HashMap<String, String>)> {
+        let mut ctx = self.engine_ctx.lock().unwrap();
+        let split = start.min(ctx.tag_queue.len());
+        let taken = ctx.tag_queue.split_off(split);
+        ctx.immediate_tag_count = ctx.immediate_tag_count.min(ctx.tag_queue.len());
+        taken
     }
 
     /// Park the current wait before appending Host-dispatched tags. Returning
@@ -5639,11 +5657,15 @@ mod tests {
         // 0（显式指定）不等待 → 回退普通计时等待。
         assert!(matches!(
             run_wait_reason("scenario=\"1\""),
-            WaitReason::ScenarioTween { mode: 1 }
+            WaitReason::ScenarioTween { mode: 1, input: 0 }
+        ));
+        assert!(matches!(
+            run_wait_reason("scenario=\"1\" input=\"1\""),
+            WaitReason::ScenarioTween { mode: 1, input: 1 }
         ));
         assert!(matches!(
             run_wait_reason("scenario=\"2\""),
-            WaitReason::ScenarioTween { mode: 2 }
+            WaitReason::ScenarioTween { mode: 2, input: 0 }
         ));
         assert!(matches!(
             run_wait_reason("scenario=\"0\" time=\"100\" input=\"1\""),

@@ -2547,9 +2547,9 @@ end)
     globals.set("inject", true).unwrap();
     submit_playback_keys(&mut session, epoch, &[(13, false)]);
     assert_eq!(step(&mut session, 5, 502), ScriptIoProgress::Event);
+    globals.set("inject", false).unwrap();
     assert_eq!(step(&mut session, 6, 503), ScriptIoProgress::Event);
     assert_eq!(count("marks"), 1);
-    globals.set("inject", false).unwrap();
     globals.set("reject", true).unwrap();
     submit_playback_keys(&mut session, epoch, &[(13, true)]);
     assert_eq!(step(&mut session, 7, 504), ScriptIoProgress::Event);
@@ -7575,4 +7575,169 @@ __engine:setEventHandler{
             reason: asb_interpreter::WaitReason::Stop { reason: None }
         })
     ));
+}
+
+#[test]
+fn timed_wait_input_one_fires_click_wait_hooks_and_accepts_override_decide() {
+    let (mut session, epoch, mut host) = playback_project(
+        br#"*top
+[keyconfig role=0 keys=124]
+[setonpush key=1 handler=calllua function=on_push]
+[wait time=999999 input=1]
+[calllua function=done]
+[stop]
+[lua]
+function on_wait_in(e)
+    local r = e:getScriptWaitReason()
+    if r and r.time then wait_flag = true end
+end
+function on_wait_out(e)
+    local r = e:getScriptWaitReason()
+    if r and r.time then wait_flag = nil end
+end
+function on_push()
+    pushed = (pushed or 0) + 1
+end
+function on_frame(e)
+    if exclick then
+        e:overrideKey{status=0}
+        e:overrideKey{key=exclick, status=32}
+        exclick = nil
+    end
+end
+function done()
+    finished = true
+end
+__engine:setEventHandler{
+    onClickWaitIn = "on_wait_in",
+    onClickWaitOut = "on_wait_out",
+    onEnterFrame = "on_frame",
+}
+__engine:setEventFilter(function(e, name, p)
+    if name == "setonpush" and wait_flag then
+        exclick = 124
+        return 1
+    end
+    return 0
+end)
+[/lua]
+"#,
+    );
+    drive_playback_boot(&mut session, &mut host);
+    let globals = session.interpreter().lua().globals();
+    assert_eq!(globals.get::<Option<bool>>("wait_flag").unwrap(), Some(true));
+    assert_eq!(globals.get::<Option<bool>>("finished").unwrap(), None);
+
+    // Physical click is claimed by eventFilter while wait_flag is active, which
+    // schedules virtual key 124 (status=32) on the next onEnterFrame to exit wait.
+    submit_playback_keys(&mut session, epoch, &[(1, true)]);
+    assert_eq!(
+        session.step_queued_frame(playback_frame(2, 16)).unwrap(),
+        ScriptIoProgress::Event
+    );
+    submit_playback_keys(&mut session, epoch, &[(1, false)]);
+    assert_eq!(
+        session.step_queued_frame(playback_frame(3, 32)).unwrap(),
+        ScriptIoProgress::Event
+    );
+    assert_eq!(globals.get::<Option<bool>>("finished").unwrap(), Some(true));
+    assert_eq!(globals.get::<Option<bool>>("wait_flag").unwrap(), None);
+}
+
+#[test]
+fn enter_frame_queued_tags_interrupt_stop_wait_and_run_continuation() {
+    let (mut session, _, mut host) = playback_project(
+        br#"*top
+[calllua function=arm_timer]
+[stop]
+[lua]
+function arm_timer(e)
+    deadline = e:now() + 50
+end
+function on_frame(e)
+    if deadline and e:now() >= deadline then
+        deadline = nil
+        e:enqueueTag{"calllua", ["function"]="after_timer"}
+    end
+end
+function after_timer()
+    fired = (fired or 0) + 1
+end
+__engine:setEventHandler{onEnterFrame = "on_frame"}
+[/lua]
+"#,
+    );
+    drive_playback_boot(&mut session, &mut host);
+    let globals = session.interpreter().lua().globals();
+    assert_eq!(globals.get::<Option<u32>>("fired").unwrap(), None);
+
+    assert_eq!(
+        session.step_queued_frame(playback_frame(2, 30)).unwrap(),
+        ScriptIoProgress::Event
+    );
+    assert_eq!(globals.get::<Option<u32>>("fired").unwrap(), None);
+
+    assert_eq!(
+        session.step_queued_frame(playback_frame(3, 60)).unwrap(),
+        ScriptIoProgress::Event
+    );
+    assert_eq!(globals.get::<Option<u32>>("fired").unwrap(), Some(1));
+}
+
+#[test]
+fn message_layer_switch_without_layered_preserves_layered_and_appended_text_reveals() {
+    let (mut session, epoch, mut host) = playback_project(
+        br#"*top
+[chgmsg id=1.mw.adv layered=1]
+[scetween mode=init type=in]
+[scetween mode=add type=in param=alpha ease=none time=0 delay=20 diff=-255]
+[print data="Name"]
+[flip]
+[/chgmsg]
+[chgmsg id=1.mw.adv]
+[print data="Body"]
+[wait scenario=1 input=1]
+[calllua function=after_wait]
+[stop]
+[lua]
+function after_wait()
+    reached = true
+end
+[/lua]
+"#,
+    );
+    drive_playback_boot(&mut session, &mut host);
+
+    // Frame 1 pauses at [flip]; frame 2 runs the second [chgmsg]/[print] and
+    // enters [wait scenario=1 input=1]; frame 3 delivers click input to finish it.
+    assert_eq!(
+        session.step_queued_frame(playback_frame(2, 16)).unwrap(),
+        ScriptIoProgress::Event
+    );
+
+    // Subsequent chgmsg without layered= must preserve layered=1 on 1.mw.adv
+    // rather than detaching it onto __msg_overlay:1.mw.adv.
+    let snapshot = session.scene.as_ref().unwrap().save_snapshot();
+    assert!(snapshot.get("1.mw.adv").is_some());
+    assert!(
+        snapshot.get("__msg_overlay:1.mw.adv").is_none(),
+        "omitted layered attribute must not detach a layered message node"
+    );
+
+    // Advance enough time to reveal both the initial "Name" and appended "Body"
+    // and deliver click input to satisfy [wait scenario=1 input=1].
+    submit_playback_keys(&mut session, epoch, &[(1, true)]);
+    assert_eq!(
+        session.step_queued_frame(playback_frame(3, 500)).unwrap(),
+        ScriptIoProgress::Event
+    );
+    assert_eq!(
+        session
+            .interpreter()
+            .lua()
+            .globals()
+            .get::<Option<bool>>("reached")
+            .unwrap(),
+        Some(true)
+    );
 }

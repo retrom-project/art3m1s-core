@@ -423,7 +423,9 @@ impl SceneProjection {
             Event::FontClose => renderer.font_pop(),
             Event::MessageLayerSwitch { id, stack, layered } => {
                 renderer.switch_message_layer(id.as_deref(), *stack);
-                renderer.font_state_mut().active_layer_mut().layered = *layered == Some(1);
+                if let Some(layered) = *layered {
+                    renderer.font_state_mut().active_layer_mut().layered = layered == 1;
+                }
             }
             Event::MessageLayerPop => renderer.pop_message_layer(),
             Event::LineBreak { omitblankline } => {

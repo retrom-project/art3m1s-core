@@ -796,6 +796,11 @@ impl TextRenderer for GlyphTextRenderer {
             layer.reveal_pending = true;
             layer.reveal_clock_ms = 0;
             layer.reveal_index = 0;
+        } else {
+            // Appending text to a layer whose earlier prefix already finished revealing
+            // must re-arm reveal_pending without resetting reveal_index/reveal_clock_ms,
+            // otherwise appended glyphs never reveal and is_reveal_complete() stays false.
+            layer.reveal_pending = true;
         }
         layer.text_buffer.extend(glyphs);
     }
@@ -1492,6 +1497,26 @@ impl TextRenderer for GlyphTextRenderer {
             crate::text::render::ScetweenSetMode::Add => {
                 // add：追加配置，不替换现有的。
                 layer.scetween.push(config);
+            }
+        }
+        // Changing scetween on a layer whose current page is already revealed
+        // must keep reveal_clock_ms past the new duration so already-shown
+        // glyphs do not retroactively revert to start alpha/offset.
+        if !layer.reveal_pending && !layer.text_buffer.is_empty() {
+            let char_count = layer.text_buffer.len();
+            let max_total: u64 = layer
+                .scetween
+                .iter()
+                .filter(|c| c.mode.is_entrance() != layer.text_hidden)
+                .map(|c| {
+                    (char_count.saturating_sub(1) as u64)
+                        .saturating_mul(c.delay_per_char)
+                        .saturating_add(c.time_per_char)
+                })
+                .max()
+                .unwrap_or(0);
+            if layer.reveal_clock_ms < max_total {
+                layer.reveal_clock_ms = max_total;
             }
         }
     }
@@ -2469,6 +2494,64 @@ mod tests {
         assert_eq!(off.0, -100.0, "槽位 3 的字符在 50ms 时还未开始");
         let off = scetween_char_offset(&[cfg], 1, 50, false);
         assert_eq!(off.0, 0.0, "槽位 0 的字符在 50ms 时已完成");
+    }
+
+    #[test]
+    fn appending_text_rearms_reveal_and_scetween_update_preserves_completed_clock() {
+        let mut renderer = GlyphTextRenderer::new();
+        renderer.set_scetween(ScetweenConfig {
+            param: Some("alpha".into()),
+            diff: Some(-255.0),
+            delay_per_char: 20,
+            time_per_char: 0,
+            ..Default::default()
+        });
+        {
+            let layer = renderer.font_state_mut().active_layer_mut();
+            layer.text_buffer = glyphs("AB");
+            layer.reveal_pending = true;
+            layer.reveal_index = 0;
+            layer.reveal_clock_ms = 0;
+        }
+        renderer.advance_reveal(100);
+        assert!(renderer.is_reveal_complete());
+        assert_eq!(
+            renderer.font_state().layers[super::DEFAULT_MESSAGE_LAYER].reveal_index,
+            2
+        );
+
+        // Append glyphs to a layer whose earlier prefix already finished revealing.
+        // Without a loaded font, simulate push_text's non-empty append via push_line_break
+        // plus direct glyph append with push_text semantics.
+        renderer.push_line_break();
+        {
+            let layer = renderer.font_state_mut().active_layer_mut();
+            let was_empty = layer.text_buffer.is_empty();
+            assert!(!was_empty);
+            layer.reveal_pending = true;
+            layer.text_buffer.extend(glyphs("CD"));
+        }
+        assert!(!renderer.is_reveal_complete());
+        renderer.advance_reveal(200);
+        assert!(renderer.is_reveal_complete());
+        assert_eq!(
+            renderer.font_state().layers[super::DEFAULT_MESSAGE_LAYER].reveal_index,
+            5
+        );
+
+        // Updating scetween on an already-revealed page must keep reveal_clock_ms >= max_total
+        // so characters beyond index 0 do not revert to alpha 0.
+        renderer.font_state_mut().active_layer_mut().reveal_clock_ms = 0;
+        renderer.set_scetween(ScetweenConfig {
+            param: Some("alpha".into()),
+            diff: Some(-255.0),
+            delay_per_char: 30,
+            time_per_char: 10,
+            ..Default::default()
+        });
+        let layer = &renderer.font_state().layers[super::DEFAULT_MESSAGE_LAYER];
+        let off = scetween_char_offset(&layer.scetween, 4, layer.reveal_clock_ms, false);
+        assert_eq!(off.5, 1.0, "completed text must stay opaque after scetween update");
     }
 
     // ── ruby ──

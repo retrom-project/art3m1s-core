@@ -56,6 +56,7 @@ impl ScriptIoSession {
             return Err(ProtocolError::WouldBlock);
         }
         self.frame_handler_due = false;
+        self.frame_handler_running = false;
         self.translations.clear(&mut self.transport);
         self.shutdown = Shutdown::Saving;
         self.save_work = Some(SaveWork::Queued(if self.control.autosave_allow == 1 {
@@ -264,9 +265,12 @@ impl ScriptIoSession {
         self.wait_start = None;
         self.scenario_event = None;
         self.frame_handler_due = false;
+        self.frame_handler_running = false;
+        self.frame_handler_tag_baseline = 0;
         self.was_click_wait = false;
         self.pending_lifecycle_handlers.clear();
         self.lifecycle_handler_running = false;
+        self.lifecycle_handler_tag_baseline = 0;
         self.completed = false;
         if let Some(scene) = self.scene.as_mut() {
             scene.reset_for_engine(self.frame);

@@ -699,7 +699,7 @@ impl TagHandler for WaitHandler {
             .and_then(|v| v.parse::<i32>().ok())
             .filter(|m| *m == 1 || *m == 2)
         {
-            crate::event::WaitReason::ScenarioTween { mode }
+            crate::event::WaitReason::ScenarioTween { mode, input }
         } else if let Some(se) = ctx.instruction.get("se").filter(|v| !v.is_empty()) {
             crate::event::WaitReason::Se {
                 id: se.to_string(),
@@ -1005,11 +1005,15 @@ mod tests {
         // scenario=1/2 等待场景文本 Tween；指定时 time 被忽略
         assert!(matches!(
             run_wait("scenario=\"1\" time=\"999\""),
-            WaitReason::ScenarioTween { mode: 1 }
+            WaitReason::ScenarioTween { mode: 1, input: 0 }
+        ));
+        assert!(matches!(
+            run_wait("scenario=\"1\" input=\"1\""),
+            WaitReason::ScenarioTween { mode: 1, input: 1 }
         ));
         assert!(matches!(
             run_wait("scenario=\"2\""),
-            WaitReason::ScenarioTween { mode: 2 }
+            WaitReason::ScenarioTween { mode: 2, input: 0 }
         ));
         // scenario=0（缺省语义）不构成 Tween 等待，退回 Timed
         assert!(matches!(

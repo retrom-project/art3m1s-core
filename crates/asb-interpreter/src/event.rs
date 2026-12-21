@@ -691,6 +691,8 @@ pub enum WaitReason {
     ScenarioTween {
         /// 1=等待场景文本出现的 Tween 完成，2=等待场景文本隐藏的 Tween 完成
         mode: i32,
+        /// 0=不可跳过，1=输入可跳过并立刻完成揭示，2=仅跳过模式可跳过
+        input: i32,
     },
     /// A Host scenario is waiting for these layers' property tweens to finish.
     LayerTweens { layers: Vec<String> },
