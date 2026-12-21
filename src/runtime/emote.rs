@@ -93,6 +93,7 @@ impl EmoteState {
         files: Vec<(String, Vec<u8>)>,
         width: u32,
         height: u32,
+        auto_progress: bool,
         resources: HostResources,
     ) -> Result<bool, String> {
         if files.len() != 1 {
@@ -107,7 +108,8 @@ impl EmoteState {
             .ok_or_else(|| format!("E-Mote layer {id} has no model file"))?;
         self.next_generation = self.next_generation.wrapping_add(1);
         let generation = self.next_generation;
-        let instance = EmoteInstance::new(generation, &path, bytes, width, height, resources)?;
+        let instance =
+            EmoteInstance::new(generation, &path, bytes, width, height, auto_progress, resources)?;
         let slots = self.layers.entry(id.to_string()).or_default();
         slots.attach_to_scene = true;
         if slots.active.is_none() {
@@ -159,6 +161,21 @@ impl EmoteState {
         Ok(())
     }
 
+    pub fn query<T>(
+        &self,
+        id: &str,
+        next: bool,
+        f: impl FnOnce(&ArtemisEmoteLayer) -> T,
+    ) -> Option<T> {
+        let slots = self.layers.get(id)?;
+        let instance = if next {
+            slots.pending.as_ref()?
+        } else {
+            slots.active.as_ref()?
+        };
+        Some(f(&instance.playback))
+    }
+
     pub fn advance(&mut self, delta_ms: u64) -> bool {
         let frames = delta_ms as f32 * 60.0 / 1000.0;
         let mut changed = false;
@@ -167,7 +184,9 @@ impl EmoteState {
                 .into_iter()
                 .flatten()
             {
-                changed |= instance.playback.advance(frames);
+                if instance.playback.auto_progress() {
+                    changed |= instance.playback.advance(frames);
+                }
             }
         }
         changed
@@ -223,6 +242,7 @@ impl EmoteInstance {
         bytes: Vec<u8>,
         width: u32,
         height: u32,
+        auto_progress: bool,
         resources: HostResources,
     ) -> Result<Self, String> {
         let document = PsbDocument::from_bytes(bytes)
@@ -246,7 +266,7 @@ impl EmoteInstance {
             );
         }
         Ok(Self {
-            playback: ArtemisEmoteLayer::new(model, generation, width, height),
+            playback: ArtemisEmoteLayer::new(model, generation, width, height, auto_progress),
             textures,
             texture_source_bytes,
             resources,

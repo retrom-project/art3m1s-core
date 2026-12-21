@@ -71,6 +71,15 @@ impl EmotePlayback {
                 frames,
                 easing,
             } => self.player.set_variable(label, value, frames, easing),
+            EmoteCommand::SetVariableDiff {
+                module,
+                label,
+                value,
+                frames,
+                easing,
+            } => self
+                .player
+                .set_variable_diff(module, label, value, frames, easing),
             EmoteCommand::PlayTimeline { label, flags } => {
                 self.player.play_model_timeline(&self.model, label, flags)
             }
@@ -85,11 +94,51 @@ impl EmotePlayback {
                 easing,
             } => self.player.fade_out_timeline(label, frames, easing),
             EmoteCommand::StopTimeline { label } => self.player.stop_timeline(label),
+            EmoteCommand::SetColor {
+                rgba,
+                frames,
+                easing,
+            } => self.player.set_color(rgba, frames, easing),
+            EmoteCommand::SetGrayscale {
+                rate,
+                frames,
+                easing,
+            } => self.player.set_grayscale(rate, frames, easing),
+            EmoteCommand::SetMeshDivisionRatio(ratio) => self.player.set_mesh_division_ratio(ratio),
+            EmoteCommand::SetHairScale(scale) => self.player.set_hair_scale(scale),
+            EmoteCommand::SetBustScale(scale) => self.player.set_bust_scale(scale),
             EmoteCommand::Pass => self.player.pass(),
             EmoteCommand::Step => self.player.step(),
             EmoteCommand::Skip => self.player.skip(),
         }
         self.player.take_commands().for_each(drop);
+    }
+
+    pub fn variable_count(&self) -> usize {
+        self.model.info().variables.len()
+    }
+
+    pub fn variable_label_at(&self, index: usize) -> Option<&str> {
+        self.model.info().variables.get(index).map(String::as_str)
+    }
+
+    pub fn get_variable(&self, label: &str) -> f32 {
+        if label.is_empty() {
+            return 0.0;
+        }
+        self.base_variables().get(label).copied().unwrap_or(0.0)
+    }
+
+    pub fn is_timeline_playing(&self, label: &str) -> bool {
+        self.player.is_timeline_playing(&self.model, label)
+    }
+
+    pub fn color(&self) -> [f32; 4] {
+        self.player.color()
+    }
+
+    pub fn grayscale(&self) -> f32 {
+        self.player.grayscale()
     }
 
     pub fn clear_variable(&mut self, label: &str) {
@@ -124,14 +173,8 @@ impl EmotePlayback {
         self.evaluate_state(&self.render_state())
     }
 
-    /// Samples the pose before an engine applies any additional variable overrides.
-    pub fn render_state(&self) -> EmoteRenderState {
-        let mut state = EmoteRenderState {
-            // The base motion is the static model graph entry. Timeline
-            // playback drives its parameterized layers independently.
-            motion_time: 0.0,
-            variables: BTreeMap::new(),
-        };
+    fn base_variables(&self) -> BTreeMap<String, f32> {
+        let mut variables = BTreeMap::new();
         let samples = self.player.active_timeline_samples(&self.model);
         for (timeline, values) in samples.iter().filter(|(state, _)| {
             self.model
@@ -140,7 +183,7 @@ impl EmotePlayback {
                 .is_some_and(|timeline| !timeline.diff)
         }) {
             for (label, value) in values {
-                let current = state.variables.entry(label.clone()).or_insert(0.0);
+                let current = variables.entry(label.clone()).or_insert(0.0);
                 *current += (*value - *current) * timeline.weight.clamp(0.0, 1.0);
             }
         }
@@ -151,12 +194,26 @@ impl EmotePlayback {
                 .is_some_and(|timeline| timeline.diff)
         }) {
             for (label, value) in values {
-                *state.variables.entry(label.clone()).or_insert(0.0) +=
+                *variables.entry(label.clone()).or_insert(0.0) +=
                     *value * timeline.weight.clamp(0.0, 1.0);
             }
         }
         for (label, variable) in self.player.variables() {
-            state.variables.insert(label.clone(), variable.value);
+            variables.insert(label.clone(), variable.value);
+        }
+        variables
+    }
+
+    /// Samples the pose before an engine applies any additional variable overrides.
+    pub fn render_state(&self) -> EmoteRenderState {
+        let mut state = EmoteRenderState {
+            // The base motion is the static model graph entry. Timeline
+            // playback drives its parameterized layers independently.
+            motion_time: 0.0,
+            variables: self.base_variables(),
+        };
+        for ((_, label), diff) in self.player.variable_diffs() {
+            *state.variables.entry(label.clone()).or_insert(0.0) += diff.value;
         }
         for blink in &self.eye_blinks {
             blink.apply(&mut state.variables);

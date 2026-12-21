@@ -434,6 +434,7 @@ pub fn install(interpreter: &Interpreter) -> Result<()> {
             let id: String = params.get("id")?;
             let width: u32 = params.get("width")?;
             let height: u32 = params.get("height")?;
+            let progress: bool = params.get("progress").unwrap_or(true);
             let files: mlua::Table = params.get("files")?;
             if files.raw_len() != 1 {
                 return Err(mlua::Error::external(
@@ -447,18 +448,34 @@ pub fn install(interpreter: &Interpreter) -> Result<()> {
                 .callbacks
                 .resolve_emote_model_path(&file)
                 .map_err(mlua::Error::external)?;
-            Ok((id, path, width, height))
+            Ok((id, path, width, height, progress))
         })?,
     )?;
     let emote_context = ctx.clone();
     helpers.set(
         "install_emote_model",
-        lua.create_function(move |lua, (id, path, width, height, bytes): (String, String, u32, u32, mlua::String)| {
-            let next = emote_context.lock().unwrap().callbacks.create_emote_layer_from_bytes(
-                &id, &path, bytes.as_bytes().to_vec(), width, height,
-            ).map_err(mlua::Error::external)?;
-            lua.create_userdata(crate::lua_engine::EmoteLayerApi::new(emote_context.clone(), id, next))
-        })?,
+        lua.create_function(
+            move |lua, (id, path, width, height, progress, bytes): (String, String, u32, u32, bool, mlua::String)| {
+                let next = emote_context
+                    .lock()
+                    .unwrap()
+                    .callbacks
+                    .create_emote_layer_from_bytes_with_progress(
+                        &id,
+                        &path,
+                        bytes.as_bytes().to_vec(),
+                        width,
+                        height,
+                        progress,
+                    )
+                    .map_err(mlua::Error::external)?;
+                lua.create_userdata(crate::lua_engine::EmoteLayerApi::new(
+                    emote_context.clone(),
+                    id,
+                    next,
+                ))
+            },
+        )?,
     )?;
     let layer_query_context = ctx.clone();
     helpers.set(

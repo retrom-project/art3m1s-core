@@ -31,6 +31,13 @@ pub enum EmoteLayerCommand {
         frames: f32,
         easing: u32,
     },
+    SetVariableDiff {
+        module: String,
+        label: String,
+        value: f32,
+        frames: f32,
+        easing: u32,
+    },
     PlayTimeline {
         label: String,
         flags: u32,
@@ -47,6 +54,28 @@ pub enum EmoteLayerCommand {
     },
     StopTimeline {
         label: String,
+    },
+    Progress {
+        frames: f32,
+    },
+    SetColor {
+        rgba: u32,
+        frames: f32,
+        easing: u32,
+    },
+    SetGrayscale {
+        rate: f32,
+        frames: f32,
+        easing: u32,
+    },
+    SetMeshDivisionRatio {
+        ratio: f32,
+    },
+    SetHairScale {
+        scale: f32,
+    },
+    SetBustScale {
+        scale: f32,
     },
     Pass,
     Step,
@@ -307,6 +336,18 @@ pub trait EngineCallbacks: Send + Sync {
         Err(unsupported_emote())
     }
 
+    /// Creates the pending E-Mote model with explicit auto-progress configuration.
+    fn create_emote_layer_with_progress(
+        &self,
+        id: &str,
+        files: &[String],
+        width: u32,
+        height: u32,
+        _progress: bool,
+    ) -> crate::Result<bool> {
+        self.create_emote_layer(id, files, width, height)
+    }
+
     /// Resolves a model name to a logical Host IO path.
     fn resolve_emote_model_path(&self, _path: &str) -> crate::Result<String> {
         Err(unsupported_emote())
@@ -324,6 +365,19 @@ pub trait EngineCallbacks: Send + Sync {
         Err(unsupported_emote())
     }
 
+    /// Installs an embedded-texture PSB with explicit auto-progress configuration.
+    fn create_emote_layer_from_bytes_with_progress(
+        &self,
+        id: &str,
+        file: &str,
+        bytes: Vec<u8>,
+        width: u32,
+        height: u32,
+        _progress: bool,
+    ) -> crate::Result<bool> {
+        self.create_emote_layer_from_bytes(id, file, bytes, width, height)
+    }
+
     /// Resolves the requested E-Mote layer and returns its actual slot selector.
     fn get_emote_layer(&self, _id: &str, _next: bool) -> Option<bool> {
         None
@@ -337,6 +391,26 @@ pub trait EngineCallbacks: Send + Sync {
         _command: EmoteLayerCommand,
     ) -> crate::Result<()> {
         Err(unsupported_emote())
+    }
+
+    /// Returns the number of variables defined on the E-Mote model.
+    fn emote_variable_count(&self, _id: &str, _next: bool) -> usize {
+        0
+    }
+
+    /// Returns the 0-based variable label on the E-Mote model, or empty string if out of range.
+    fn emote_variable_label_at(&self, _id: &str, _next: bool, _index: usize) -> String {
+        String::new()
+    }
+
+    /// Returns the current base value of the named E-Mote variable.
+    fn emote_variable(&self, _id: &str, _next: bool, _label: &str) -> f32 {
+        0.0
+    }
+
+    /// Reports whether the named E-Mote timeline (or any timeline when empty) is playing.
+    fn is_emote_timeline_playing(&self, _id: &str, _next: bool, _label: &str) -> bool {
+        false
     }
 }
 
@@ -585,43 +659,135 @@ impl UserData for EmoteLayerApi {
         );
         methods.add_method(
             "setVariable",
-            |_lua, this, (label, value, frames, easing): (String, f32, f32, u32)| {
+            |_lua,
+             this,
+             (label, value, frames, easing): (String, f32, Option<f32>, Option<u32>)| {
                 this.command(EmoteLayerCommand::SetVariable {
                     label,
                     value,
-                    frames,
-                    easing,
+                    frames: frames.unwrap_or(0.0),
+                    easing: easing.unwrap_or(0),
+                })
+            },
+        );
+        methods.add_method(
+            "setVariableDiff",
+            |_lua,
+             this,
+             (module, label, value, frames, easing): (
+                String,
+                String,
+                f32,
+                Option<f32>,
+                Option<u32>,
+            )| {
+                this.command(EmoteLayerCommand::SetVariableDiff {
+                    module,
+                    label,
+                    value,
+                    frames: frames.unwrap_or(0.0),
+                    easing: easing.unwrap_or(0),
                 })
             },
         );
         methods.add_method(
             "playTimeline",
-            |_lua, this, (label, flags): (String, u32)| {
-                this.command(EmoteLayerCommand::PlayTimeline { label, flags })
+            |_lua, this, (label, flags): (String, Option<u32>)| {
+                this.command(EmoteLayerCommand::PlayTimeline {
+                    label,
+                    flags: flags.unwrap_or(0),
+                })
             },
         );
         methods.add_method(
             "fadeInTimeline",
-            |_lua, this, (label, frames, easing): (String, f32, u32)| {
+            |_lua, this, (label, frames, easing): (String, Option<f32>, Option<u32>)| {
                 this.command(EmoteLayerCommand::FadeInTimeline {
                     label,
-                    frames,
-                    easing,
+                    frames: frames.unwrap_or(0.0),
+                    easing: easing.unwrap_or(0),
                 })
             },
         );
         methods.add_method(
             "fadeOutTimeline",
-            |_lua, this, (label, frames, easing): (String, f32, u32)| {
+            |_lua, this, (label, frames, easing): (String, Option<f32>, Option<u32>)| {
                 this.command(EmoteLayerCommand::FadeOutTimeline {
                     label,
-                    frames,
-                    easing,
+                    frames: frames.unwrap_or(0.0),
+                    easing: easing.unwrap_or(0),
                 })
             },
         );
         methods.add_method("stopTimeline", |_lua, this, label: String| {
             this.command(EmoteLayerCommand::StopTimeline { label })
+        });
+        methods.add_method("progress", |_lua, this, frames: Option<f32>| {
+            this.command(EmoteLayerCommand::Progress {
+                frames: frames.unwrap_or(1.0),
+            })
+        });
+        methods.add_method("countVariables", |_lua, this, _: ()| {
+            let ctx = this.ctx.lock().unwrap();
+            Ok(ctx.callbacks.emote_variable_count(&this.id, this.next))
+        });
+        methods.add_method("getVariableLabelAt", |_lua, this, index: i64| {
+            if index < 0 {
+                return Ok(String::new());
+            }
+            let ctx = this.ctx.lock().unwrap();
+            Ok(ctx
+                .callbacks
+                .emote_variable_label_at(&this.id, this.next, index as usize))
+        });
+        methods.add_method("getVariable", |_lua, this, label: Option<String>| {
+            let Some(label) = label else {
+                return Ok(0.0f32);
+            };
+            let ctx = this.ctx.lock().unwrap();
+            Ok(ctx.callbacks.emote_variable(&this.id, this.next, &label))
+        });
+        methods.add_method("isTimelinePlaying", |_lua, this, label: Option<String>| {
+            let ctx = this.ctx.lock().unwrap();
+            Ok(ctx.callbacks.is_emote_timeline_playing(
+                &this.id,
+                this.next,
+                label.as_deref().unwrap_or(""),
+            ))
+        });
+        methods.add_method(
+            "setColor",
+            |_lua, this, (rgba, frames, easing): (f64, Option<f32>, Option<u32>)| {
+                let rgba = if rgba.is_finite() {
+                    rgba.clamp(0.0, u32::MAX as f64) as u32
+                } else {
+                    0xffff_ffff
+                };
+                this.command(EmoteLayerCommand::SetColor {
+                    rgba,
+                    frames: frames.unwrap_or(0.0),
+                    easing: easing.unwrap_or(0),
+                })
+            },
+        );
+        methods.add_method(
+            "setGrayscale",
+            |_lua, this, (rate, frames, easing): (f32, Option<f32>, Option<u32>)| {
+                this.command(EmoteLayerCommand::SetGrayscale {
+                    rate,
+                    frames: frames.unwrap_or(0.0),
+                    easing: easing.unwrap_or(0),
+                })
+            },
+        );
+        methods.add_method("setMeshDivisionRatio", |_lua, this, ratio: f32| {
+            this.command(EmoteLayerCommand::SetMeshDivisionRatio { ratio })
+        });
+        methods.add_method("setHairScale", |_lua, this, scale: f32| {
+            this.command(EmoteLayerCommand::SetHairScale { scale })
+        });
+        methods.add_method("setBustScale", |_lua, this, scale: f32| {
+            this.command(EmoteLayerCommand::SetBustScale { scale })
         });
         methods.add_method("pass", |_lua, this, _: ()| {
             this.command(EmoteLayerCommand::Pass)
@@ -1683,11 +1849,12 @@ impl UserData for EngineApi {
             Ok(ctx.callbacks.is_loading_surface_path(path.as_deref()))
         });
 
-        // e:createEmoteLayer{id=, files={...}, width=, height=} -> EmoteLayer
+        // e:createEmoteLayer{id=, files={...}, width=, height=, progress=} -> EmoteLayer
         methods.add_method("createEmoteLayer", |_lua, this, t: mlua::Table| {
             let id: String = t.get("id")?;
             let width: u32 = t.get("width")?;
             let height: u32 = t.get("height")?;
+            let progress: bool = t.get("progress").unwrap_or(true);
             let files_table: mlua::Table = t.get("files")?;
             let files = files_table
                 .sequence_values::<String>()
@@ -1695,7 +1862,7 @@ impl UserData for EngineApi {
             let next = {
                 let ctx = this.ctx.lock().unwrap();
                 ctx.callbacks
-                    .create_emote_layer(&id, &files, width, height)
+                    .create_emote_layer_with_progress(&id, &files, width, height, progress)
                     .map_err(mlua::Error::external)?
             };
             Ok(EmoteLayerApi {

@@ -4549,6 +4549,101 @@ end
 }
 
 #[test]
+fn emote_layer_supports_zero_dimension_prewarm_and_extended_lua_methods() {
+    let mut session = session(1, TransportLimits::default(), 4096);
+    let mut host = MemoryHost::default();
+    host.asset("models/red.psb", include_bytes!("fixtures/emote-red.psb"));
+    host.asset(
+        "boot.iet",
+        br#"*top
+[calllua function=check_emote]
+[stop]
+[lua]
+function check_emote(e)
+    e:setMagicPath{'model', 'models'}
+    -- Zero-sized layers are used by scripts to prewarm PSB models before deleting them.
+    local prewarm = e:createEmoteLayer{id='cache', files={':model/red.psb'}, width=0, height=0}
+    prewarm:progress(0)
+
+    local layer = e:createEmoteLayer{
+        id='actor',
+        files={':model/red.psb'},
+        width=4,
+        height=4,
+        progress=false,
+    }
+    local vars = {}
+    local count = layer:countVariables()
+    -- Scripts iterate 0..countVariables() inclusively; out-of-range labels must be "" not nil.
+    for i = 0, count do
+        local label = layer:getVariableLabelAt(i)
+        assert(type(label) == 'string')
+        vars[label] = layer:getVariable(label)
+    end
+    assert(layer:getVariableLabelAt(count) == '')
+    assert(layer:getVariable('') == 0)
+
+    layer:setVariable('face_cheek', 2, 0, 0)
+    assert(layer:getVariable('face_cheek') == 2)
+    layer:setVariableDiff('cheek', 'face_cheek', 1.5, 0, 0)
+    -- getVariable reports the base variable value without diff overlays.
+    assert(layer:getVariable('face_cheek') == 2)
+    assert(layer:isTimelinePlaying('missing') == false)
+
+    layer:setColor(0x808080ff, 0, 0)
+    layer:setGrayscale(0.9, 0, 0)
+    layer:setMeshDivisionRatio(1.0)
+    layer:setHairScale(1.0)
+    layer:setBustScale(1.0)
+    layer:progress(1)
+    layer:progress(0)
+    ok_emote = true
+end
+[/lua]
+"#,
+    );
+    session
+        .open_queued_project(
+            b"[WINDOWS]\nWIDTH=4\nHEIGHT=4\nBOOT=boot.iet\n",
+            "windows",
+            None,
+        )
+        .unwrap();
+    let frame = HostFrame {
+        id: 1,
+        monotonic_ns: 0,
+        utc_unix_ms: 0,
+        utc_offset_minutes: 0,
+    };
+    for _ in 0..16384 {
+        let progress = session.step_queued_frame(frame).unwrap();
+        session.publish_frame(progress).unwrap();
+        match progress {
+            ScriptIoProgress::Event => break,
+            ScriptIoProgress::Waiting => {}
+            progress => panic!("unexpected emote progress: {progress:?}"),
+        }
+        for request in requests(&mut session) {
+            session.submit_replies(&[host.complete(&request)]).unwrap();
+        }
+    }
+    assert!(
+        session
+            .interpreter()
+            .lua()
+            .globals()
+            .get::<bool>("ok_emote")
+            .unwrap()
+    );
+    let snapshot = session.frames.latest_snapshot().unwrap();
+    // Only the 4x4 layer emits a sprite; the 0x0 prewarm layer produces no draw commands.
+    assert_eq!(snapshot.sprites.len(), 1);
+    assert_eq!(snapshot.sprites[0].layer_id, "actor");
+    assert!(snapshot.sprites[0].grayscale);
+    assert!((snapshot.sprites[0].color_multiply[0] - (0x80 as f32 / 255.0)).abs() < 1e-4);
+}
+
+#[test]
 fn transition_preserves_the_old_scenes_nested_composite_groups() {
     use crate::host::runtime;
 

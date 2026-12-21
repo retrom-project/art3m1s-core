@@ -1122,7 +1122,19 @@ impl EngineCallbacks for SceneCallbacks {
         width: u32,
         height: u32,
     ) -> asb_interpreter::Result<bool> {
-        self.create_emote_model(id, file, bytes, [width, height])
+        self.create_emote_model(id, file, bytes, [width, height], true)
+    }
+
+    fn create_emote_layer_from_bytes_with_progress(
+        &self,
+        id: &str,
+        file: &str,
+        bytes: Vec<u8>,
+        width: u32,
+        height: u32,
+        progress: bool,
+    ) -> asb_interpreter::Result<bool> {
+        self.create_emote_model(id, file, bytes, [width, height], progress)
     }
 
     fn get_emote_layer(&self, id: &str, next: bool) -> Option<bool> {
@@ -1136,6 +1148,22 @@ impl EngineCallbacks for SceneCallbacks {
         command: asb_interpreter::EmoteLayerCommand,
     ) -> asb_interpreter::Result<()> {
         self.update_emote_model(id, next, command)
+    }
+
+    fn emote_variable_count(&self, id: &str, next: bool) -> usize {
+        self.emote_model_variable_count(id, next)
+    }
+
+    fn emote_variable_label_at(&self, id: &str, next: bool, index: usize) -> String {
+        self.emote_model_variable_label_at(id, next, index)
+    }
+
+    fn emote_variable(&self, id: &str, next: bool, label: &str) -> f32 {
+        self.emote_model_variable(id, next, label)
+    }
+
+    fn is_emote_timeline_playing(&self, id: &str, next: bool, label: &str) -> bool {
+        self.emote_model_is_timeline_playing(id, next, label)
     }
 
     fn set_magic_path(&self, name: &str, path: &str) {
