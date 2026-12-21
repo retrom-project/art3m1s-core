@@ -2034,10 +2034,21 @@ impl Interpreter {
 
     fn pop_call_frame(&mut self) -> Option<CallFrame> {
         let frame = self.call_stack.pop();
+        let depth = self.call_stack.len();
+        // Discard any parked wait checkpoints owned by frames that have now
+        // returned. Otherwise a subsequent call to the same script/label at
+        // the same caller position (e.g. ResetStack() followed by a fresh
+        // estag call) would match the stale wait and re-park forever.
+        let prev_len = self.queued_wait_checkpoints.len();
+        self.queued_wait_checkpoints
+            .retain(|checkpoint| checkpoint.stack.len() <= depth);
+        if self.queued_wait_checkpoints.len() != prev_len {
+            self.active_queued_wait = None;
+        }
         self.variables
             .lock()
             .unwrap()
-            .retain_macro_scopes(self.call_stack.len());
+            .retain_macro_scopes(depth);
         self.restore_completed_queued_barriers();
         frame
     }
@@ -4079,6 +4090,74 @@ mod tests {
         assert!(it.get_variable("after_wait").is_none());
         assert!(it.call_stack().is_empty());
         assert_eq!(it.current_host_wait_start(), Some((4, 10)));
+    }
+
+    #[test]
+    fn returning_from_parked_stop_frame_prunes_stale_wait_checkpoint() {
+        // Reproduces Gals Fiction's user_gamestart() -> estag("stop") ->
+        // user_gameclick() calling ResetStack() ([return]) followed by
+        // uitrans() ([call label=estag02]): the new call to estag02 returns
+        // to the same caller PC and must NOT re-enter the popped frame's stop.
+        let mut it = Interpreter::try_new_hosted(InterpreterConfig::default()).unwrap();
+        it.load_script(
+            "script",
+            "*main\n[calllua function=start_manual]\n[var name=continued data=1]\n[stop]\n*estag02\n[calllua function=estag_step]\n[calllua function=estag_step]\n[return]\n",
+        )
+        .unwrap();
+        it.lua()
+            .load(
+                r#"
+                phase = 0
+                step_count = 0
+                function start_manual()
+                    phase = 1
+                    step_count = 0
+                    __engine:tag{'call', file='script', label='estag02'}
+                end
+                function estag_step()
+                    step_count = step_count + 1
+                    if phase == 1 and step_count == 2 then
+                        __engine:tag{'stop'}
+                    end
+                end
+                function manual_click()
+                    -- ResetStack() pops estag02 back to *main, then uitrans calls estag02 again.
+                    __engine:tag{'return'}
+                    phase = 2
+                    step_count = 0
+                    __engine:tag{'call', file='script', label='estag02'}
+                end
+                "#,
+            )
+            .exec()
+            .unwrap();
+        it.set_callback(|event| match event {
+            Event::Wait { .. } => CallbackResult::Pause,
+            _ => CallbackResult::Continue,
+        });
+        it.start("script", "main").unwrap();
+        let ExecutionResult::Wait(stop) = it.step().unwrap() else {
+            panic!("expected estag02 stop");
+        };
+        assert_eq!(it.call_stack().len(), 1);
+        it.park_wait_for_host_dispatch(&stop, Some((1, 100)), true)
+            .unwrap();
+        it.append_queued_tags(vec![(
+            "calllua".into(),
+            HashMap::from([("function".into(), "manual_click".into())]),
+        )]);
+        let ExecutionResult::Wait(Event::Wait {
+            reason: WaitReason::Stop { .. },
+        }) = it.step().unwrap()
+        else {
+            panic!("expected script to reach final *main stop");
+        };
+        assert_eq!(
+            it.get_variable("continued"),
+            Some(Value::Int(1)),
+            "fresh estag02 call must return to *main rather than re-triggering the popped stop"
+        );
+        assert!(it.call_stack().is_empty());
     }
 
     #[test]
