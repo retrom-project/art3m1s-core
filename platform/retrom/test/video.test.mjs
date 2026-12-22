@@ -3,8 +3,10 @@ import assert from "node:assert/strict";
 import {
   applyVideoAlphaMask,
   buildProvenanceIndex,
+  computeMaskSyncAction,
   deriveMaskVideoKey,
   resolvePlayableVideo,
+  selectSyncedFramePair,
 } from "../video.mjs";
 
 function makeVfs(paths) {
@@ -124,4 +126,40 @@ test("resolvePlayableVideo resolves companion _m mask sidecar via provenance and
   assert.equal(rgba[11], 128);
   // RGB channels remain unpremultiplied
   assert.deepEqual([...rgba.slice(4, 7)], [255, 220, 100]);
+});
+
+test("selectSyncedFramePair selects newest frame-locked pair and rejects drifted buffers", () => {
+  const videoFrames = [{t: 1.0}, {t: 1.0333}, {t: 1.0667}, {t: 1.1}];
+  const maskFrames = [{t: 0.9667}, {t: 1.0}, {t: 1.0333}, {t: 1.0667}];
+  const matched = selectSyncedFramePair(videoFrames, maskFrames, 0.016);
+  assert.deepEqual(matched, {vIndex: 2, mIndex: 3, delta: 0});
+
+  const drifted = selectSyncedFramePair(
+    [{t: 2.0}, {t: 2.0333}],
+    [{t: 1.8}, {t: 1.8333}],
+    0.016,
+  );
+  assert.equal(drifted, null);
+});
+
+test("computeMaskSyncAction locks in-sync frames, nudges small drift, pauses leader on medium drift, and resets huge skew", () => {
+  assert.equal(computeMaskSyncAction(1.0, 1.005).mode, "locked");
+
+  const nudge = computeMaskSyncAction(1.05, 1.0);
+  assert.equal(nudge.mode, "nudge");
+  assert.ok(nudge.videoRate < 1 && nudge.maskRate > 1);
+
+  const pauseVideo = computeMaskSyncAction(1.15, 1.0);
+  assert.equal(pauseVideo.mode, "pause_video");
+  assert.equal(pauseVideo.pauseVideo, true);
+  assert.equal(pauseVideo.pauseMask, false);
+
+  const pauseMask = computeMaskSyncAction(1.0, 1.15);
+  assert.equal(pauseMask.mode, "pause_mask");
+  assert.equal(pauseMask.pauseMask, true);
+  assert.equal(pauseMask.pauseVideo, false);
+
+  const reset = computeMaskSyncAction(3.0, 1.0);
+  assert.equal(reset.mode, "reset");
+  assert.equal(reset.hardReset, true);
 });
