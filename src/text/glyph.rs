@@ -429,6 +429,15 @@ fn text_line_metrics(font: &FontDesc, body_height: f32) -> TextLineMetrics {
     }
 }
 
+/// Artemis `font overflow="1"`：文本超出消息层 `height` 盒高时忽略溢出内容。
+/// 第 0 行始终保留，防止紧凑单行标签因字号略大于盒高而被整行裁空。
+fn line_overflows_box(ly: &MessageLayer, metrics: TextLineMetrics, line: usize) -> bool {
+    line > 0
+        && ly.height > 0.0
+        && ly.font.overflow.as_deref() == Some("1")
+        && ((line + 1) as f32 * metrics.line_height) > ly.height + 0.5
+}
+
 fn align_layout(
     glyphs: &[GlyphInfo],
     laid: &mut [LaidGlyph],
@@ -1051,20 +1060,27 @@ impl TextRenderer for GlyphTextRenderer {
             (cfg.left, cfg.top)
         };
 
+        // 固定位置等待图标（homing=0）不依赖当前活动层的末尾字形坐标；
+        // 商业脚本（如 Sextet）常在打印正文后调用 [/chgmsg] 弹栈再进入点击等待，
+        // 此时只要场景中任一消息层有已排布正文，就应允许显示固定位置的等待图标。
+        if !cfg.homing {
+            let has_visible_text = self.state.layers.values().any(|layer| {
+                !layer.text_hidden && layer.text_buffer.iter().any(|g| g.character != "\n")
+            });
+            return has_visible_text.then_some(ClickWaitIconPlacement {
+                layer_id,
+                left: 0.0,
+                top: 0.0,
+                homing: false,
+            });
+        }
+
         let lid = self
             .state
             .active_layer
             .as_deref()
             .unwrap_or(DEFAULT_MESSAGE_LAYER);
         let ly = self.state.layers.get(lid)?;
-        // 最后一个非换行字形：图标摆在它的右端
-        let (idx, last) = ly
-            .text_buffer
-            .iter()
-            .enumerate()
-            .rev()
-            .find(|(_, g)| g.character != "\n")?;
-
         let sz = ly.font.size.unwrap_or(DEFAULT_FONT_SIZE);
         let body_height = scaled(&self.font, PxScale::from(sz))
             .map(|sf| sf.height())
@@ -1079,6 +1095,13 @@ impl TextRenderer for GlyphTextRenderer {
             &ly.keep_ranges(),
             TextAlignment::from(ly.font.align.as_deref().unwrap_or("left")),
         );
+        // 最后一个非换行且未因 overflow="1" 被裁掉的字形：图标摆在它的右端
+        let (idx, last) = ly
+            .text_buffer
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(i, g)| g.character != "\n" && !line_overflows_box(ly, metrics, laid[*i].line))?;
         let pos = laid[idx];
         Some(ClickWaitIconPlacement {
             layer_id,
@@ -1354,6 +1377,10 @@ impl TextRenderer for GlyphTextRenderer {
                 for (x, y, w, h) in
                     link_line_rects(&ly.text_buffer, &laid, link.start, end, metrics.line_height)
                 {
+                    let line = (y / metrics.line_height).round().max(0.0) as usize;
+                    if line_overflows_box(ly, metrics, line) {
+                        continue;
+                    }
                     out.push(LinkHitArea {
                         layer_id: lid.clone(),
                         link_index: idx,
@@ -1617,7 +1644,7 @@ impl TextRenderer for GlyphTextRenderer {
                     continue;
                 }
 
-                if g.character == "\n" {
+                if g.character == "\n" || line_overflows_box(ly, metrics, laid[i].line) {
                     continue;
                 }
 
@@ -1894,6 +1921,9 @@ impl TextRenderer for GlyphTextRenderer {
                 }
                 // 注音区间不可拆行（keep_ranges），因此整段在同一行
                 let line = laid[r.start].line;
+                if line_overflows_box(ly, metrics, line) {
+                    continue;
+                }
                 let base_x0 = laid[r.start].x;
                 let last = r.end - 1;
                 let base_x1 = laid[last].x + ly.text_buffer[last].advance_x;
@@ -3738,6 +3768,53 @@ mod tests {
         assert_eq!(layer_cmds[1].color.multiply, super::parse("0xbfb9ce"));
         assert_eq!(layer_cmds[2].color.multiply, super::parse("0x34210d"));
         assert_eq!(layer_cmds[3].color.multiply, [1.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn overflow_one_clips_lines_exceeding_height_while_keeping_first_line() {
+        let font = synthetic_test_font();
+        let mut r = GlyphTextRenderer::with_atlas_density(4, 2);
+        r.set_font(&font).unwrap();
+        // Match Sextet save-card metrics: size=20, spacebottom=-4 -> line_height=16, height=40.
+        // Line 0 (16 <= 40) & Line 1 (32 <= 40) fit; Line 2 (48 > 40) overflows and must be ignored.
+        r.apply_font_settings(&HashMap::from([
+            ("size".into(), "20".into()),
+            ("width".into(), "170".into()),
+            ("height".into(), "40".into()),
+            ("spacebottom".into(), "-4".into()),
+            ("overflow".into(), "1".into()),
+        ]));
+        r.push_text("AA", false);
+        r.push_line_break();
+        r.push_text("BB", false);
+        r.push_line_break();
+        r.push_text("AA", false);
+
+        let mut provider = RecordingProvider::new();
+        let cmds = r.build_text_commands(&mut provider);
+        assert_eq!(
+            cmds[super::DEFAULT_MESSAGE_LAYER].len(),
+            4,
+            "overflow=\"1\" must clip line 2 beyond height=40 (keeping only 4 glyphs on lines 0..1)"
+        );
+
+        // Without overflow="1", all 3 lines render.
+        r.apply_font_settings(&HashMap::from([("overflow".into(), "0".into())]));
+        let cmds_unclipped = r.build_text_commands(&mut provider);
+        assert_eq!(cmds_unclipped[super::DEFAULT_MESSAGE_LAYER].len(), 6);
+
+        // Tight single-line box (height < size) with overflow="1" must never clip line 0.
+        r.push_page_break(None);
+        r.apply_font_settings(&HashMap::from([
+            ("size".into(), "20".into()),
+            ("height".into(), "12".into()),
+            ("overflow".into(), "1".into()),
+        ]));
+        r.push_text("AA", false);
+        r.push_line_break();
+        r.push_text("BB", false);
+        let cmds_single = r.build_text_commands(&mut provider);
+        assert_eq!(cmds_single[super::DEFAULT_MESSAGE_LAYER].len(), 2);
     }
 }
 

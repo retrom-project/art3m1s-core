@@ -69,22 +69,68 @@ pub(crate) fn font_fallback_candidates(face: &str) -> Vec<String> {
 pub(crate) fn capture_message_text(state: &FontState) -> Option<crate::save::MessageTextSnapshot> {
     use crate::save::{MessageLayerTextSnapshot, MessageTextSnapshot};
 
+    let format_box = |value: f32| {
+        if value.fract().abs() < 1e-4 {
+            format!("{}", value.round() as i64)
+        } else {
+            value.to_string()
+        }
+    };
     let mut layers: Vec<_> = state
         .layers
         .iter()
-        .filter(|(_, layer)| !layer.page_tags.is_empty())
-        .map(|(id, layer)| MessageLayerTextSnapshot {
-            id: id.clone(),
-            page_font: layer.page_font.clone(),
-            tags: layer.page_tags.clone(),
+        .filter_map(|(id, layer)| {
+            let has_box = layer.left != 0.0
+                || layer.top != 0.0
+                || layer.width != 0.0
+                || layer.height != 0.0;
+            let raw_font = if layer.page_tags.is_empty() && layer.page_font.is_empty() {
+                layer.font.to_raw()
+            } else {
+                std::collections::HashMap::new()
+            };
+            if layer.page_tags.is_empty()
+                && layer.page_font.is_empty()
+                && !has_box
+                && raw_font.is_empty()
+            {
+                return None;
+            }
+            let mut page_font = if layer.page_tags.is_empty() && layer.page_font.is_empty() {
+                raw_font
+            } else {
+                layer.page_font.clone()
+            };
+            let tag_sets = |key: &str| {
+                layer.page_tags.iter().any(|tag| match tag {
+                    BacklogTag::Font(settings) => settings.contains_key(key),
+                    _ => false,
+                })
+            };
+            for (key, value) in [
+                ("left", layer.left),
+                ("top", layer.top),
+                ("width", layer.width),
+                ("height", layer.height),
+            ] {
+                if value != 0.0 && !page_font.contains_key(key) && !tag_sets(key) {
+                    page_font.insert(key.to_string(), format_box(value));
+                }
+            }
+            Some(MessageLayerTextSnapshot {
+                id: id.clone(),
+                page_font,
+                tags: layer.page_tags.clone(),
+            })
         })
         .collect();
-    if layers.is_empty() {
+    if layers.is_empty() && state.glyph_config.is_empty() {
         return None;
     }
     layers.sort_by(|a, b| a.id.cmp(&b.id));
     Some(MessageTextSnapshot {
         active_layer: state.active_layer.clone(),
         layers,
+        glyph_config: state.glyph_config.clone(),
     })
 }

@@ -522,6 +522,11 @@ impl CoreRuntime {
             snapshot.layers.len(),
             snapshot.active_layer
         );
+        if !snapshot.glyph_config.is_empty()
+            && let Some(renderer) = self.text_renderer.as_mut()
+        {
+            renderer.set_glyph_config(&snapshot.glyph_config);
+        }
         for layer in &snapshot.layers {
             if let Some(face) = layer.page_font.get("face").filter(|face| !face.is_empty()) {
                 self.load_script_font(face);

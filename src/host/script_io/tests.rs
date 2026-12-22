@@ -7874,3 +7874,145 @@ fn engine_reset_resets_compositor_clock_so_post_reset_saves_advance_text_reveal(
         "scetween typewriter must advance and complete after [reset]"
     );
 }
+
+#[test]
+fn restore_text_preserves_layer_box_geometry_empty_configured_layers_and_glyph_config() {
+    let (mut session, epoch, mut host) = playback_project(
+        br#"*top
+[chgmsg id=1.80.mw.name layered=1]
+[font left=110 top=527 width=300 height=32 size=26]
+[chgmsg id=1.80.mw.adv layered=1]
+[font left=228 top=590 width=730 height=120 size=34]
+[glyph layer=1.80.mw.glyph homing=0]
+[print data="Line one"]
+[rp]
+[print data="Line two"]
+[wt0]
+"#,
+    );
+    session.set_default_font(epoch, &test_font()).unwrap();
+    drive_playback_boot(&mut session, &mut host);
+
+    let snapshot = session
+        .scene
+        .as_ref()
+        .unwrap()
+        .capture_text()
+        .expect("configured layers and glyph must be captured");
+    assert_eq!(
+        snapshot.glyph_config.get("layer").map(String::as_str),
+        Some("1.80.mw.glyph")
+    );
+    assert!(
+        snapshot.layers.iter().any(|l| l.id == "1.80.mw.name"),
+        "configured-but-empty name layer must be preserved in MessageTextSnapshot"
+    );
+
+    // Restore into a brand-new session (simulating reload-save + Continue from Title).
+    let (mut fresh, fresh_epoch, mut fresh_host) = playback_project(b"*top\n[stop]\n");
+    fresh.set_default_font(fresh_epoch, &test_font()).unwrap();
+    drive_playback_boot(&mut fresh, &mut fresh_host);
+    fresh.scene.as_ref().unwrap().restore_text(Some(snapshot));
+
+    let fresh_scene = fresh.scene.as_ref().unwrap();
+    assert_eq!(
+        fresh_scene.layer_box("1.80.mw.adv"),
+        Some((228.0, 590.0, 730.0, 120.0))
+    );
+    assert_eq!(
+        fresh_scene.layer_box("1.80.mw.name"),
+        Some((110.0, 527.0, 300.0, 32.0))
+    );
+    assert_eq!(fresh_scene.glyph_layer().as_deref(), Some("1.80.mw.glyph"));
+}
+
+#[test]
+fn click_wait_icon_stays_hidden_until_text_reveal_completes_at_click_wait() {
+    let (mut session, epoch, mut host) = playback_project(
+        br#"*top
+[lyc id=1.90 width=16 height=16 color=ffffffff left=980 top=650]
+[chgmsg id=adv layered=1]
+[font left=100 top=500 width=600 height=120 size=32]
+[glyph layer=1.90 homing=0]
+[scetween mode=init type=in]
+[scetween mode=add type=in param=alpha ease=none time=0 delay=40 diff=-255]
+[print data="AAAAAAAAAA"]
+[/chgmsg]
+[wt0]
+[chgmsg id=adv]
+[rp]
+[stop]
+"#,
+    );
+    session.set_default_font(epoch, &test_font()).unwrap();
+    session.frames_enabled = true;
+    drive_playback_boot(&mut session, &mut host);
+
+    let glyph_visible = |session: &ScriptIoSession| {
+        session
+            .scene
+            .as_ref()
+            .unwrap()
+            .scene_layer_visible("1.90")
+    };
+
+    let mut frame_id = 1u64;
+    let mut now_ms = 0u64;
+    let step_frame = |session: &mut ScriptIoSession,
+                      host: &mut MemoryHost,
+                      fid: &mut u64,
+                      ms: &mut u64,
+                      dt: u64| {
+        *fid += 1;
+        *ms += dt;
+        let frame = playback_frame(*fid, *ms);
+        for _ in 0..256 {
+            let progress = session.step_queued_frame(frame).unwrap();
+            let mut buf = vec![0; 65536];
+            let polled = session.poll_events(&mut buf);
+            buf.truncate(polled.written_bytes);
+            for req in decode_requests(&buf) {
+                session.submit_replies(&[host.complete(&req)]).unwrap();
+            }
+            if matches!(
+                progress,
+                ScriptIoProgress::Event | ScriptIoProgress::Completed
+            ) {
+                session.publish_frame(progress).unwrap();
+                break;
+            }
+        }
+    };
+
+    // At t=20ms while scetween is mid-reveal, click-wait icon must stay hidden.
+    step_frame(&mut session, &mut host, &mut frame_id, &mut now_ms, 20);
+    assert!(
+        !session.scene.as_ref().unwrap().text_revealed(),
+        "scetween should still be mid-reveal at 20ms"
+    );
+    assert_eq!(
+        glyph_visible(&session),
+        Some(false),
+        "click-wait icon must stay hidden while text is still revealing"
+    );
+
+    // Advance past full reveal (10 chars * 40ms = 400ms).
+    for _ in 0..12 {
+        step_frame(&mut session, &mut host, &mut frame_id, &mut now_ms, 50);
+    }
+    assert!(session.scene.as_ref().unwrap().text_revealed());
+    assert_eq!(
+        glyph_visible(&session),
+        Some(true),
+        "click-wait icon must become visible once text reveal completes at click wait"
+    );
+
+    // Click to advance past [wt0] -> [rp] -> [stop]: icon must hide immediately.
+    submit_playback_keys(&mut session, epoch, &[(13, true)]);
+    step_frame(&mut session, &mut host, &mut frame_id, &mut now_ms, 20);
+    assert_eq!(
+        glyph_visible(&session),
+        Some(false),
+        "click-wait icon must hide after leaving click wait"
+    );
+}

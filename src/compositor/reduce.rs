@@ -581,6 +581,27 @@ impl Compositor {
         }
     }
 
+    /// 按图层 ID 隐藏当前已存在且可见的点击等待图标图层（不复活已删除的图层）。
+    ///
+    /// 用于 `[glyph]` 刚注册新图层或读档恢复场景后，图标图层在场景中原本可见但
+    /// `active_wait_icon` 尚未记录的情形，避免非点击等待阶段提前露出等待图标。
+    pub fn hide_click_wait_icon_layer(&mut self, layer_id: &str) -> bool {
+        if self.active_wait_icon.as_deref() == Some(layer_id) {
+            self.active_wait_icon = None;
+        }
+        if self
+            .scene
+            .get(layer_id)
+            .is_some_and(|layer| layer.props.visible != Some(false))
+        {
+            let raw = HashMap::from([("visible".to_string(), "0".to_string())]);
+            self.scene.set_props(layer_id, &raw);
+            true
+        } else {
+            false
+        }
+    }
+
     /// 当前显示中的等待图标图层 ID（测试/查询用）。
     pub fn active_wait_icon(&self) -> Option<&str> {
         self.active_wait_icon.as_deref()

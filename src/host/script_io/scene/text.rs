@@ -206,9 +206,14 @@ impl SceneIo {
 
     pub(in crate::host::script_io) fn restore_text(&self, snapshot: Option<MessageTextSnapshot>) {
         let mut scene = self.scene.lock().unwrap();
+        scene.hide_configured_click_wait_icons();
         scene.text.renderer.clear_scene_text();
+        scene.text.renderer.set_glyph_config(&HashMap::new());
         scene.text.renderer.font_state_mut().active_layer = None;
         if let Some(snapshot) = snapshot {
+            if !snapshot.glyph_config.is_empty() {
+                scene.text.renderer.set_glyph_config(&snapshot.glyph_config);
+            }
             for page in snapshot.layers {
                 let overlay = message_layer_scene_id(&page.id, false);
                 let layered = scene.compositor.scene().get(&overlay).is_none()
@@ -220,6 +225,26 @@ impl SceneIo {
                 });
                 let layer = scene.text.renderer.font_state_mut().active_layer_mut();
                 layer.font = FontDesc::from_raw(&page.page_font);
+                layer.left = page
+                    .page_font
+                    .get("left")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0.0);
+                layer.top = page
+                    .page_font
+                    .get("top")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0.0);
+                layer.width = page
+                    .page_font
+                    .get("width")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0.0);
+                layer.height = page
+                    .page_font
+                    .get("height")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0.0);
                 layer.page_font = page.page_font;
                 layer.text_hidden = false;
                 scene.select_text_face();
@@ -239,6 +264,7 @@ impl SceneIo {
             scene.text.renderer.font_state_mut().active_layer = snapshot.active_layer;
             scene.text.renderer.reveal_all();
         }
+        scene.hide_configured_click_wait_icons();
         let active = scene.text.renderer.font_state().active_layer.clone();
         scene.compositor.set_default_message_layer(active);
         scene.select_text_face();
@@ -337,6 +363,37 @@ impl SceneIo {
         let mut scene = self.scene.lock().unwrap();
         scene.text.renderer.reveal_all();
         scene.dirty = true;
+    }
+
+    #[cfg(test)]
+    pub(in crate::host::script_io) fn layer_box(&self, id: &str) -> Option<(f32, f32, f32, f32)> {
+        let scene = self.scene.lock().unwrap();
+        let layer = scene.text.renderer.font_state().layers.get(id)?;
+        Some((layer.left, layer.top, layer.width, layer.height))
+    }
+
+    #[cfg(test)]
+    pub(in crate::host::script_io) fn glyph_layer(&self) -> Option<String> {
+        self.scene
+            .lock()
+            .unwrap()
+            .text
+            .renderer
+            .font_state()
+            .glyph_icon
+            .layer
+            .clone()
+    }
+
+    #[cfg(test)]
+    pub(in crate::host::script_io) fn scene_layer_visible(&self, id: &str) -> Option<bool> {
+        self.scene
+            .lock()
+            .unwrap()
+            .compositor
+            .scene()
+            .get(id)
+            .and_then(|layer| layer.props.visible)
     }
 }
 
@@ -442,7 +499,20 @@ impl SceneProjection {
             Event::SceneOut => renderer.hide_text(),
             Event::RubyStart { text } => renderer.ruby_start(text),
             Event::RubyEnd => renderer.ruby_end(),
-            Event::GlyphConfig(settings) => renderer.set_glyph_config(settings),
+            Event::GlyphConfig(settings) => {
+                let prev_layer = renderer.font_state().glyph_icon.layer.clone();
+                let prev_rplayer = renderer.font_state().glyph_icon.rplayer.clone();
+                renderer.set_glyph_config(settings);
+                let new_layer = renderer.font_state().glyph_icon.layer.clone();
+                let new_rplayer = renderer.font_state().glyph_icon.rplayer.clone();
+                self.compositor.hide_click_wait_icon();
+                for id in [prev_layer, prev_rplayer, new_layer, new_rplayer]
+                    .into_iter()
+                    .flatten()
+                {
+                    self.compositor.hide_click_wait_icon_layer(&id);
+                }
+            }
             Event::LinkStart {
                 file,
                 label,
@@ -530,6 +600,31 @@ impl SceneProjection {
         }
         self.dirty = true;
         true
+    }
+
+    pub(super) fn hide_configured_click_wait_icons(&mut self) -> bool {
+        let mut changed = self.compositor.hide_click_wait_icon();
+        let glyph = &self.text.renderer.font_state().glyph_icon;
+        let ids = [glyph.layer.clone(), glyph.rplayer.clone()];
+        for id in ids.into_iter().flatten() {
+            changed |= self.compositor.hide_click_wait_icon_layer(&id);
+        }
+        changed
+    }
+
+    pub(super) fn drive_click_wait_icon(&mut self, show: bool) -> bool {
+        if show
+            && self.text.renderer.is_reveal_complete()
+            && let Some(placement) = self.text.renderer.click_wait_icon_placement(false)
+        {
+            return self.compositor.show_click_wait_icon(
+                &placement.layer_id,
+                placement.left,
+                placement.top,
+                placement.homing,
+            );
+        }
+        self.hide_configured_click_wait_icons()
     }
 }
 

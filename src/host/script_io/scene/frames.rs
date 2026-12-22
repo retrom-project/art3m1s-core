@@ -31,7 +31,19 @@ impl ScriptIoSession {
         let (Some(scene), Some(frame)) = (&self.scene, self.frame) else {
             return Ok(());
         };
+        let show_click_wait_icon = matches!(
+            self.scenario_event,
+            Some(asb_interpreter::event::Event::Wait {
+                reason: asb_interpreter::event::WaitReason::Generic
+                    | asb_interpreter::event::WaitReason::Generic0,
+            })
+        ) && self.transition.is_none()
+            && self.pending_lifecycle_handlers.is_empty()
+            && !self.lifecycle_handler_running;
         let mut scene = scene.scene.lock().unwrap();
+        if scene.drive_click_wait_icon(show_click_wait_icon) {
+            scene.dirty = true;
+        }
         if !scene.dirty && self.transition.is_none() && !self.frames.latest_is_transition() {
             return Ok(());
         }
