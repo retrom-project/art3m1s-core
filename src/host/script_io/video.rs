@@ -98,6 +98,15 @@ impl Video {
         }
         Ok(())
     }
+
+    pub(super) fn reset_for_engine(
+        &mut self,
+        transport: &mut SessionTransport,
+    ) -> Result<(), ProtocolError> {
+        self.stop_for_shutdown(transport)?;
+        self.handlers.clear();
+        Ok(())
+    }
 }
 
 impl ScriptIoSession {

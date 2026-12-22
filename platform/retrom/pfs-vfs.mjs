@@ -295,6 +295,21 @@ export async function openPfsVfs(files, readFile) {
     });
   }
 
+  // Expose the archive containers themselves (e.g. root.pfs, root.pfs.000) as
+  // fallback stat/read entries when no inner or loose file shares their path.
+  // Scripts commonly probe `file_exists("root.pfs")` to distinguish full builds
+  // from trial builds.
+  for (const archive of [...baseArchives, ...numberedCandidates]) {
+    const normKey = normalizeVfsKey(archive.path);
+    if (!normKey || entries.has(normKey)) continue;
+    entries.set(normKey, {
+      kind: "loose",
+      path: archive.path,
+      size: archive.sizeBytes,
+      revision: nextRevision++,
+    });
+  }
+
   const stat = (rawKey) => {
     const entry = entries.get(normalizeVfsKey(rawKey));
     if (!entry) return {found: false, size: 0, revision: 0};

@@ -267,8 +267,13 @@ impl CoreRuntime {
             // [wait scenario=1|2]：等待场景文本出现/隐藏的 Tween 完成。
             // 本实现里隐藏（mode=2）是瞬时的，等待立即解除；
             // 出现（mode=1）等逐字揭示完成。
-            WaitReason::ScenarioTween { mode } => {
-                self.skip_active() || mode != 1 || self.is_text_reveal_complete()
+            WaitReason::ScenarioTween { mode, input } => {
+                if *input == 1 && advance_requested {
+                    self.reveal_text_now();
+                    true
+                } else {
+                    self.skip_active() || *mode != 1 || self.is_text_reveal_complete()
+                }
             }
             _ => {
                 if advance_requested {
@@ -1221,7 +1226,7 @@ mod tests {
             id: "mv".into()
         })));
         assert!(!wait_reason_is_input_wait(Some(
-            &WaitReason::ScenarioTween { mode: 1 }
+            &WaitReason::ScenarioTween { mode: 1, input: 0 }
         )));
         assert!(!wait_reason_is_input_wait(None));
     }

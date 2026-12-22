@@ -20,7 +20,29 @@ pub const ATLAS_NAME: &str = ":text/atlas";
 pub(crate) const DEFAULT_MESSAGE_LAYER: &str = "adv01";
 /// 未提供字号时的缺省字号（Artemis 默认值）。
 const DEFAULT_FONT_SIZE: f32 = 40.0;
-const OUTLINE_OFFSETS: [(f32, f32); 4] = [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)];
+const MAX_OUTLINE_SIZE: f32 = 16.0;
+/// 仅在 atlas 完全耗尽、无法分配膨胀描边槽位时退化使用的 8 方向圆环偏移。
+const OUTLINE_FALLBACK_OFFSETS: [(f32, f32); 8] = [
+    (-1.0, 0.0),
+    (1.0, 0.0),
+    (0.0, -1.0),
+    (0.0, 1.0),
+    (-0.70710677, -0.70710677),
+    (0.70710677, -0.70710677),
+    (-0.70710677, 0.70710677),
+    (0.70710677, 0.70710677),
+];
+
+#[derive(Debug, Clone, Copy)]
+struct OutlineGlyphSlot {
+    page: usize,
+    atlas_x: u32,
+    atlas_y: u32,
+    atlas_w: u32,
+    atlas_h: u32,
+    pad_logical_x: f32,
+    pad_logical_y: f32,
+}
 
 struct Atlas {
     name: String,
@@ -97,6 +119,7 @@ pub struct GlyphTextRenderer {
     atlas_limit: usize,
     raster_scale: u32,
     cache: HashMap<(u64, u16, u32), (usize, u32, u32, u32, u32)>,
+    outline_cache: HashMap<(usize, u32, u32, u32, u32, u32), OutlineGlyphSlot>,
     /// atlas 里的纯白小块（link type=0 hover 强调的白色方形板用），惰性分配
     white_patch: Option<(usize, u32, u32)>,
 }
@@ -193,7 +216,201 @@ struct TextLineMetrics {
     ruby_top: f32,
 }
 
-/// Artemis 的一行由「行顶间距 + 注音 + 中间距 + 正文 + 行底间距」组成。
+/// 有效描边半径（逻辑像素）。
+///
+/// Artemis 支持数值属性 `outline` 与旧版逗号分隔 `style="outline"`；
+/// 显式 `outline=0` 关闭描边。
+fn font_outline_size(font: &FontDesc) -> f32 {
+    if let Some(size) = font.outline_size {
+        return if size.is_finite() && size > 0.0 {
+            size
+        } else {
+            0.0
+        };
+    }
+    let style = font.style.as_deref().unwrap_or("");
+    if style.contains("outline") { 1.0 } else { 0.0 }
+}
+
+/// 有效阴影偏移距离（逻辑像素）。显式 `shadow=0` 关闭阴影。
+fn font_shadow_size(font: &FontDesc) -> f32 {
+    if let Some(size) = font.shadow_size {
+        return if size.is_finite() && size > 0.0 {
+            size
+        } else {
+            0.0
+        };
+    }
+    let style = font.style.as_deref().unwrap_or("");
+    if style.contains("shadow") { 2.0 } else { 0.0 }
+}
+
+fn font_ruby_outline_size(font: &FontDesc) -> f32 {
+    if let Some(size) = font.ruby_outline_size {
+        return if size.is_finite() && size > 0.0 {
+            size
+        } else {
+            0.0
+        };
+    }
+    let style = font.style.as_deref().unwrap_or("");
+    if style.contains("outline") { 1.0 } else { 0.0 }
+}
+
+fn font_ruby_shadow_size(font: &FontDesc) -> f32 {
+    if let Some(size) = font.ruby_shadow_size {
+        return if size.is_finite() && size > 0.0 {
+            size
+        } else {
+            0.0
+        };
+    }
+    let style = font.style.as_deref().unwrap_or("");
+    if style.contains("shadow") { 2.0 } else { 0.0 }
+}
+
+/// Artemis 字形水平步进修正量：
+/// 原版引擎的字形盒随描边（左右各扩 `outline`）与右下阴影（右扩 `shadow`）同步扩大，
+/// 再叠加 `kerning`（因此脚本关闭描边/阴影时会通过 `kerning += 2*outline + shadow` 保持等宽，
+/// 商业剧本也常用负 `kerning` 收紧带描边字符的间距）。
+fn glyph_advance_extra(font: &FontDesc, has_ink: bool) -> f32 {
+    let kerning = font
+        .kerning
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0);
+    let deco = if has_ink {
+        font_outline_size(font) * 2.0 + font_shadow_size(font)
+    } else {
+        0.0
+    };
+    deco + kerning
+}
+
+fn ruby_advance_extra(font: &FontDesc, has_ink: bool) -> f32 {
+    if has_ink {
+        font_ruby_outline_size(font) * 2.0 + font_ruby_shadow_size(font)
+    } else {
+        0.0
+    }
+}
+
+fn outline_cache_key(g: &GlyphInfo, outline_size: f32) -> Option<(usize, u32, u32, u32, u32, u32)> {
+    if !outline_size.is_finite()
+        || outline_size <= 0.0
+        || g.atlas_w <= 0.0
+        || g.atlas_h <= 0.0
+        || g.width <= 0.0
+        || g.height <= 0.0
+    {
+        return None;
+    }
+    let page = g.texture_id.0 as usize;
+    let ax = g.atlas_x.round() as u32;
+    let ay = g.atlas_y.round() as u32;
+    let aw = g.atlas_w.round() as u32;
+    let ah = g.atlas_h.round() as u32;
+    if aw == 0 || ah == 0 || ax + aw > ATLAS_SZ || ay + ah > ATLAS_SZ {
+        return None;
+    }
+    let clamped = outline_size.min(MAX_OUTLINE_SIZE);
+    let quantized = (clamped * 16.0).round().max(1.0) as u32;
+    Some((page, ax, ay, aw, ah, quantized))
+}
+
+/// 圆形抗锯齿形态学膨胀：在 `rx, ry`（atlas 像素半径）的圆形核内取加权最大覆盖率，
+/// 生成无方向缺口、边缘平滑连续的 360° 描边 alpha 位图。
+fn dilate_alpha_circular(src: &[u8], w: u32, h: u32, rx: f32, ry: f32) -> (u32, u32, u32, u32, Vec<u8>) {
+    let rx = rx.max(0.5);
+    let ry = ry.max(0.5);
+    let pad_x = (rx + 0.5).ceil().max(1.0) as u32;
+    let pad_y = (ry + 0.5).ceil().max(1.0) as u32;
+    let ow = w + 2 * pad_x;
+    let oh = h + 2 * pad_y;
+    let r_ref = rx.max(ry);
+    let mut kernel: Vec<(i32, i32, u16)> = Vec::new();
+    for dy in -(pad_y as i32)..=(pad_y as i32) {
+        let ny = dy as f32 / ry;
+        for dx in -(pad_x as i32)..=(pad_x as i32) {
+            let nx = dx as f32 / rx;
+            let dist = (nx * nx + ny * ny).sqrt() * r_ref;
+            let weight = (r_ref + 0.5 - dist).clamp(0.0, 1.0);
+            if weight > 0.0 {
+                kernel.push((dx, dy, (weight * 256.0).round() as u16));
+            }
+        }
+    }
+    let mut out = vec![0u8; (ow * oh) as usize];
+    let ow_usize = ow as usize;
+    let w_usize = w as usize;
+    let px_i = pad_x as i32;
+    let py_i = pad_y as i32;
+    for y in 0..h as usize {
+        let row = &src[y * w_usize..(y + 1) * w_usize];
+        let by = y as i32 + py_i;
+        for (x, &a) in row.iter().enumerate() {
+            if a == 0 {
+                continue;
+            }
+            let a_u32 = a as u32;
+            let bx = x as i32 + px_i;
+            for &(dx, dy, wq) in &kernel {
+                let dst_idx = (by + dy) as usize * ow_usize + (bx + dx) as usize;
+                let v = ((a_u32 * wq as u32 + 128) >> 8).min(255) as u8;
+                if v > out[dst_idx] {
+                    out[dst_idx] = v;
+                }
+            }
+        }
+    }
+    (ow, oh, pad_x, pad_y, out)
+}
+
+fn downsample_alpha_2x(src: &[u8], w: u32, h: u32) -> (u32, u32, Vec<u8>) {
+    let dw = w.div_ceil(2);
+    let dh = h.div_ceil(2);
+    let mut out = vec![0u8; (dw * dh) as usize];
+    for y in 0..dh {
+        for x in 0..dw {
+            let mut sum = 0u32;
+            let mut count = 0u32;
+            for sy in (y * 2)..((y * 2 + 2).min(h)) {
+                for sx in (x * 2)..((x * 2 + 2).min(w)) {
+                    sum += src[(sy * w + sx) as usize] as u32;
+                    count += 1;
+                }
+            }
+            out[(y * dw + x) as usize] = (sum / count.max(1)) as u8;
+        }
+    }
+    (dw, dh, out)
+}
+
+fn char_quad_transform(
+    pos_x: f32,
+    pos_y: f32,
+    quad_w: f32,
+    quad_h: f32,
+    scale_x: f32,
+    scale_y: f32,
+    rotate_deg: f32,
+) -> Affine2 {
+    let translate = Affine2::from_translation(Vec2::new(pos_x, pos_y));
+    if (scale_x - 1.0).abs() <= 1e-6
+        && (scale_y - 1.0).abs() <= 1e-6
+        && rotate_deg.abs() <= 1e-6
+    {
+        return translate;
+    }
+    let cx = quad_w * 0.5;
+    let cy = quad_h * 0.5;
+    translate
+        * Affine2::from_translation(Vec2::new(cx, cy))
+        * Affine2::from_angle(rotate_deg.to_radians())
+        * Affine2::from_scale(Vec2::new(scale_x, scale_y))
+        * Affine2::from_translation(Vec2::new(-cx, -cy))
+}
+
+/// Artemis 的一行由「行顶间距 + 注音 + 中间距 + 描边上缘 + 正文 + 描边下缘 + 阴影 + 行底间距」组成。
 ///
 /// 旧实现直接用字体的 typographic height 作为行高，导致脚本为字体差异设置的
 /// spacetop/spacemiddle/spacebottom 完全失效，正文和姓名层都会出现稳定的纵向偏移。
@@ -202,12 +419,23 @@ fn text_line_metrics(font: &FontDesc, body_height: f32) -> TextLineMetrics {
     let ruby_height = font.ruby_size.unwrap_or(0.0).max(0.0);
     let spacemiddle = font.spacemiddle.unwrap_or(0.0);
     let spacebottom = font.spacebottom.unwrap_or(0.0);
-    let body_top = spacetop + ruby_height + spacemiddle;
+    let outline_pad = font_outline_size(font);
+    let shadow_pad = font_shadow_size(font);
+    let body_top = spacetop + ruby_height + spacemiddle + outline_pad;
     TextLineMetrics {
-        line_height: (body_top + body_height + spacebottom).max(1.0),
+        line_height: (body_top + body_height + outline_pad + shadow_pad + spacebottom).max(1.0),
         body_top,
         ruby_top: spacetop,
     }
+}
+
+/// Artemis `font overflow="1"`：文本超出消息层 `height` 盒高时忽略溢出内容。
+/// 第 0 行始终保留，防止紧凑单行标签因字号略大于盒高而被整行裁空。
+fn line_overflows_box(ly: &MessageLayer, metrics: TextLineMetrics, line: usize) -> bool {
+    line > 0
+        && ly.height > 0.0
+        && ly.font.overflow.as_deref() == Some("1")
+        && ((line + 1) as f32 * metrics.line_height) > ly.height + 0.5
 }
 
 fn align_layout(
@@ -424,6 +652,7 @@ impl GlyphTextRenderer {
             atlas_limit,
             raster_scale,
             cache: HashMap::new(),
+            outline_cache: HashMap::new(),
             white_patch: None,
         }
     }
@@ -558,6 +787,104 @@ impl GlyphTextRenderer {
             height: h as f32,
             advance_x,
         })
+    }
+
+    /// 确保指定填充字形在给定描边宽度下已在 atlas 中缓存圆形抗锯齿描边槽位。
+    fn ensure_glyph_outline(
+        &mut self,
+        g: &GlyphInfo,
+        outline_size: f32,
+    ) -> Option<OutlineGlyphSlot> {
+        let key = outline_cache_key(g, outline_size)?;
+        if let Some(&slot) = self.outline_cache.get(&key) {
+            return Some(slot);
+        }
+        let (src_page, ax, ay, aw, ah, _) = key;
+        if src_page >= self.atlases.len() {
+            return None;
+        }
+        let mut src_alpha = vec![0u8; (aw * ah) as usize];
+        {
+            let atlas = &self.atlases[src_page];
+            for row in 0..ah as usize {
+                let src_row = ((ay as usize + row) * ATLAS_SZ as usize + ax as usize) * 4;
+                let dst_row = row * aw as usize;
+                for col in 0..aw as usize {
+                    src_alpha[dst_row + col] = atlas.px[src_row + col * 4 + 3];
+                }
+            }
+        }
+
+        let os = outline_size.min(MAX_OUTLINE_SIZE);
+        let sx = aw as f32 / g.width;
+        let sy = ah as f32 / g.height;
+        let rx = os * sx;
+        let ry = os * sy;
+        let est_pad_x = (rx + 0.5).ceil().max(1.0) as u32;
+        let est_pad_y = (ry + 0.5).ceil().max(1.0) as u32;
+        let est_w = aw + 2 * est_pad_x;
+        let est_h = ah + 2 * est_pad_y;
+
+        let full_alloc = if est_w + 1 <= ATLAS_SZ && est_h + 1 <= ATLAS_SZ {
+            self.alloc_atlas_region(est_w + 1, est_h + 1)
+        } else {
+            None
+        };
+
+        let (page, ox, oy, ow, oh, pad_logical_x, pad_logical_y, alpha_buf) =
+            if let Some((page, ox, oy)) = full_alloc {
+                let (ow, oh, pad_x, pad_y, alpha_buf) =
+                    dilate_alpha_circular(&src_alpha, aw, ah, rx, ry);
+                (
+                    page,
+                    ox,
+                    oy,
+                    ow,
+                    oh,
+                    pad_x as f32 / sx,
+                    pad_y as f32 / sy,
+                    alpha_buf,
+                )
+            } else if sx > 1.5 && sy > 1.5 {
+                let (dw, dh, ds_alpha) = downsample_alpha_2x(&src_alpha, aw, ah);
+                let dsx = dw as f32 / g.width;
+                let dsy = dh as f32 / g.height;
+                let (ow, oh, pad_x, pad_y, alpha_buf) =
+                    dilate_alpha_circular(&ds_alpha, dw, dh, os * dsx, os * dsy);
+                if ow + 1 > ATLAS_SZ || oh + 1 > ATLAS_SZ {
+                    return None;
+                }
+                let (page, ox, oy) = self.alloc_atlas_region(ow + 1, oh + 1)?;
+                (
+                    page,
+                    ox,
+                    oy,
+                    ow,
+                    oh,
+                    pad_x as f32 / dsx,
+                    pad_y as f32 / dsy,
+                    alpha_buf,
+                )
+            } else {
+                return None;
+            };
+
+        let mut rgba = vec![255u8; (ow * oh * 4) as usize];
+        for (i, &a) in alpha_buf.iter().enumerate() {
+            rgba[i * 4 + 3] = a;
+        }
+        self.atlases[page].write(ox, oy, ow, oh, &rgba);
+        let slot = OutlineGlyphSlot {
+            page,
+            atlas_x: ox,
+            atlas_y: oy,
+            atlas_w: ow,
+            atlas_h: oh,
+            pad_logical_x,
+            pad_logical_y,
+        };
+        self.outline_cache.insert(key, slot);
+        Some(slot)
     }
 
     /// 确保 atlas 里有一块纯白像素（返回其中心坐标），
@@ -733,20 +1060,27 @@ impl TextRenderer for GlyphTextRenderer {
             (cfg.left, cfg.top)
         };
 
+        // 固定位置等待图标（homing=0）不依赖当前活动层的末尾字形坐标；
+        // 商业脚本（如 Sextet）常在打印正文后调用 [/chgmsg] 弹栈再进入点击等待，
+        // 此时只要场景中任一消息层有已排布正文，就应允许显示固定位置的等待图标。
+        if !cfg.homing {
+            let has_visible_text = self.state.layers.values().any(|layer| {
+                !layer.text_hidden && layer.text_buffer.iter().any(|g| g.character != "\n")
+            });
+            return has_visible_text.then_some(ClickWaitIconPlacement {
+                layer_id,
+                left: 0.0,
+                top: 0.0,
+                homing: false,
+            });
+        }
+
         let lid = self
             .state
             .active_layer
             .as_deref()
             .unwrap_or(DEFAULT_MESSAGE_LAYER);
         let ly = self.state.layers.get(lid)?;
-        // 最后一个非换行字形：图标摆在它的右端
-        let (idx, last) = ly
-            .text_buffer
-            .iter()
-            .enumerate()
-            .rev()
-            .find(|(_, g)| g.character != "\n")?;
-
         let sz = ly.font.size.unwrap_or(DEFAULT_FONT_SIZE);
         let body_height = scaled(&self.font, PxScale::from(sz))
             .map(|sf| sf.height())
@@ -761,6 +1095,13 @@ impl TextRenderer for GlyphTextRenderer {
             &ly.keep_ranges(),
             TextAlignment::from(ly.font.align.as_deref().unwrap_or("left")),
         );
+        // 最后一个非换行且未因 overflow="1" 被裁掉的字形：图标摆在它的右端
+        let (idx, last) = ly
+            .text_buffer
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(i, g)| g.character != "\n" && !line_overflows_box(ly, metrics, laid[*i].line))?;
         let pos = laid[idx];
         Some(ClickWaitIconPlacement {
             layer_id,
@@ -778,13 +1119,21 @@ impl TextRenderer for GlyphTextRenderer {
             .page_tags
             .push(BacklogTag::Text(content.to_string()));
 
-        let sz = {
+        let (sz, font) = {
             let layer = self.state.active_layer_mut();
-            layer.font.size.unwrap_or(DEFAULT_FONT_SIZE)
+            (
+                layer.font.size.unwrap_or(DEFAULT_FONT_SIZE),
+                layer.font.clone(),
+            )
         };
         let glyphs: Vec<GlyphInfo> = content
             .chars()
-            .filter_map(|c| self.rasterize_glyph(c, sz))
+            .filter_map(|c| {
+                let mut g = self.rasterize_glyph(c, sz)?;
+                let has_ink = g.atlas_w > 0.0 && g.atlas_h > 0.0;
+                g.advance_x = (g.advance_x + glyph_advance_extra(&font, has_ink)).max(0.0);
+                Some(g)
+            })
             .collect();
         if glyphs.is_empty() {
             return;
@@ -796,6 +1145,11 @@ impl TextRenderer for GlyphTextRenderer {
             layer.reveal_pending = true;
             layer.reveal_clock_ms = 0;
             layer.reveal_index = 0;
+        } else {
+            // Appending text to a layer whose earlier prefix already finished revealing
+            // must re-arm reveal_pending without resetting reveal_index/reveal_clock_ms,
+            // otherwise appended glyphs never reveal and is_reveal_complete() stays false.
+            layer.reveal_pending = true;
         }
         layer.text_buffer.extend(glyphs);
     }
@@ -826,19 +1180,24 @@ impl TextRenderer for GlyphTextRenderer {
     }
 
     fn replace_text_span(&mut self, span: &TextSpanToken, content: &str) -> Option<isize> {
-        let valid = self.state.layers.get(&span.layer_id).is_some_and(|layer| {
-            layer.generation == span.generation
+        let Some(font) = self.state.layers.get(&span.layer_id).and_then(|layer| {
+            (layer.generation == span.generation
                 && span.start <= span.end
                 && span.end <= layer.text_buffer.len()
-                && layer.font.face == span.font_face
-        });
-        if !valid {
+                && layer.font.face == span.font_face)
+                .then(|| layer.font.clone())
+        }) else {
             return None;
-        }
+        };
 
         let glyphs: Vec<GlyphInfo> = content
             .chars()
-            .filter_map(|c| self.rasterize_glyph(c, span.font_size))
+            .filter_map(|c| {
+                let mut g = self.rasterize_glyph(c, span.font_size)?;
+                let has_ink = g.atlas_w > 0.0 && g.atlas_h > 0.0;
+                g.advance_x = (g.advance_x + glyph_advance_extra(&font, has_ink)).max(0.0);
+                Some(g)
+            })
             .collect();
         let layer = self.state.layers.get_mut(&span.layer_id)?;
         replace_layer_span(layer, span, glyphs, content)
@@ -906,7 +1265,7 @@ impl TextRenderer for GlyphTextRenderer {
     }
 
     fn ruby_end(&mut self) {
-        let (start, text, ruby_sz) = {
+        let (start, text, ruby_sz, font) = {
             let l = self.state.active_layer_mut();
             let Some((start, text)) = l.open_ruby.take() else {
                 return;
@@ -914,12 +1273,22 @@ impl TextRenderer for GlyphTextRenderer {
             l.page_tags.push(BacklogTag::RubyEnd);
             // rubysize 缺省：文档未给缺省值，按 Artemis 惯例取正文字号的一半
             let base_sz = l.font.size.unwrap_or(DEFAULT_FONT_SIZE);
-            (start, text, l.font.ruby_size.unwrap_or(base_sz * 0.5))
+            (
+                start,
+                text,
+                l.font.ruby_size.unwrap_or(base_sz * 0.5),
+                l.font.clone(),
+            )
         };
         // 注音字形按 rubysize 光栅化（与正文共用 atlas）
         let glyphs: Vec<GlyphInfo> = text
             .chars()
-            .filter_map(|c| self.rasterize_glyph(c, ruby_sz))
+            .filter_map(|c| {
+                let mut g = self.rasterize_glyph(c, ruby_sz)?;
+                let has_ink = g.atlas_w > 0.0 && g.atlas_h > 0.0;
+                g.advance_x = (g.advance_x + ruby_advance_extra(&font, has_ink)).max(0.0);
+                Some(g)
+            })
             .collect();
         let l = self.state.active_layer_mut();
         let end = l.text_buffer.len();
@@ -1008,6 +1377,10 @@ impl TextRenderer for GlyphTextRenderer {
                 for (x, y, w, h) in
                     link_line_rects(&ly.text_buffer, &laid, link.start, end, metrics.line_height)
                 {
+                    let line = (y / metrics.line_height).round().max(0.0) as usize;
+                    if line_overflows_box(ly, metrics, line) {
+                        continue;
+                    }
                     out.push(LinkHitArea {
                         layer_id: lid.clone(),
                         link_index: idx,
@@ -1154,6 +1527,38 @@ impl TextRenderer for GlyphTextRenderer {
         if any_type0_hover {
             self.ensure_white_patch();
         }
+        // 在 flush 之前为所有带描边的可见正文/注音字形生成并缓存圆形抗锯齿描边，
+        // 确保新建描边槽位当帧立即上传至 GPU。
+        let pending_outlines: Vec<(GlyphInfo, f32)> = self
+            .state
+            .layers
+            .values()
+            .flat_map(|ly| {
+                let body_os = font_outline_size(&ly.font);
+                let ruby_os = font_ruby_outline_size(&ly.font);
+                let mut reqs = Vec::new();
+                if body_os > 0.0 {
+                    for g in &ly.text_buffer {
+                        if g.character != "\n" && g.atlas_w > 0.0 && g.atlas_h > 0.0 {
+                            reqs.push((g.clone(), body_os));
+                        }
+                    }
+                }
+                if ruby_os > 0.0 {
+                    for r in &ly.rubies {
+                        for g in &r.glyphs {
+                            if g.atlas_w > 0.0 && g.atlas_h > 0.0 {
+                                reqs.push((g.clone(), ruby_os));
+                            }
+                        }
+                    }
+                }
+                reqs
+            })
+            .collect();
+        for (g, os) in pending_outlines {
+            let _ = self.ensure_glyph_outline(&g, os);
+        }
         let textures: Vec<Option<(TextureId, TextureInfo)>> = self
             .atlases
             .iter_mut()
@@ -1202,14 +1607,10 @@ impl TextRenderer for GlyphTextRenderer {
                 .as_deref()
                 .map(parse)
                 .unwrap_or([0.0, 0.0, 0.0]);
-            let st = ly.font.style.as_deref().unwrap_or("");
-            // Artemis enables these effects through the numeric font
-            // properties as well as the legacy comma-separated style field.
-            // Checking style alone drops a nonzero outline/shadow setting.
-            let has_outline =
-                st.contains("outline") || ly.font.outline_size.is_some_and(|size| size > 0.0);
-            let has_shadow =
-                st.contains("shadow") || ly.font.shadow_size.is_some_and(|size| size > 0.0);
+            let outline_size = font_outline_size(&ly.font);
+            let shadow_size = font_shadow_size(&ly.font);
+            let ruby_outline_size = font_ruby_outline_size(&ly.font);
+            let ruby_shadow_size = font_ruby_shadow_size(&ly.font);
             let page_alpha = ly.font.entire_alpha.unwrap_or(255) as f32 / 255.0;
             let page_transform = message_page_transform(ly);
 
@@ -1229,7 +1630,11 @@ impl TextRenderer for GlyphTextRenderer {
                 .filter(|c| c.mode.is_entrance() != text_hidden)
                 .find_map(|c| c.random_order.as_ref());
 
-            let mut v = Vec::new();
+            // 按 阴影 -> 描边 -> 正文 三层分桶，避免相邻字符的描边/阴影覆盖前一字符的填充笔画。
+            let mut shadows = Vec::new();
+            let mut outlines = Vec::new();
+            let mut fills = Vec::new();
+
             for (i, g) in ly.text_buffer.iter().enumerate() {
                 let reveal_slot = random_order
                     .and_then(|order| order.get(i).copied())
@@ -1239,11 +1644,12 @@ impl TextRenderer for GlyphTextRenderer {
                     continue;
                 }
 
-                if g.character == "\n" {
+                if g.character == "\n" || line_overflows_box(ly, metrics, laid[i].line) {
                     continue;
                 }
 
-                let fx = ly.left + laid[i].x + g.offset_x;
+                // 描边向外扩展 outline_size，将填充起点右移 outline_size 使描边左缘贴齐排版格。
+                let fx = ly.left + laid[i].x + g.offset_x + outline_size;
                 let fy = ly.top
                     + metrics.body_top
                     + g.offset_y
@@ -1288,75 +1694,220 @@ impl TextRenderer for GlyphTextRenderer {
                     let char_scale_y = anim_offset.3;
                     let char_rotate = anim_offset.4;
                     let char_alpha = anim_offset.5;
+                    let opacity = char_alpha * page_alpha;
 
-                    let mut base_transform = Affine2::from_translation(Vec2::new(pos_x, pos_y));
+                    let base_transform = char_quad_transform(
+                        pos_x,
+                        pos_y,
+                        g.width,
+                        g.height,
+                        char_scale_x,
+                        char_scale_y,
+                        char_rotate,
+                    );
 
-                    // 如果每字符有缩放或旋转，围绕字形中心变换
-                    if (char_scale_x - 1.0).abs() > 1e-6
-                        || (char_scale_y - 1.0).abs() > 1e-6
-                        || char_rotate.abs() > 1e-6
-                    {
-                        let cx_center = g.width * 0.5;
-                        let cy_center = g.height * 0.5;
-                        let to_center = Affine2::from_translation(Vec2::new(cx_center, cy_center));
-                        let from_center =
-                            Affine2::from_translation(Vec2::new(-cx_center, -cy_center));
-                        let rot = Affine2::from_angle(char_rotate.to_radians());
-                        let scl = Affine2::from_scale(Vec2::new(char_scale_x, char_scale_y));
-                        base_transform = Affine2::from_translation(Vec2::new(pos_x, pos_y))
-                            * to_center
-                            * rot
-                            * scl
-                            * from_center;
+                    let outline_slot = if outline_size > 0.0 {
+                        outline_cache_key(g, outline_size)
+                            .and_then(|key| self.outline_cache.get(&key).copied())
+                            .and_then(|slot| {
+                                textures
+                                    .get(slot.page)
+                                    .copied()
+                                    .flatten()
+                                    .map(|(otex, _)| (slot, otex))
+                            })
+                    } else {
+                        None
+                    };
+
+                    if shadow_size > 0.0 {
+                        if let Some((slot, otex)) = outline_slot {
+                            // 带描边时阴影投射描边外轮廓（与 Artemis 原版一致），
+                            // 否则未描边阴影会被同方向描边完全遮挡。
+                            let ow = g.width + slot.pad_logical_x * 2.0;
+                            let oh = g.height + slot.pad_logical_y * 2.0;
+                            shadows.push(DrawCommand {
+                                texture: otex,
+                                size: TextureInfo {
+                                    width: ATLAS_SZ,
+                                    height: ATLAS_SZ,
+                                },
+                                transform: page_transform
+                                    * char_quad_transform(
+                                        pos_x - slot.pad_logical_x + shadow_size,
+                                        pos_y - slot.pad_logical_y + shadow_size,
+                                        ow,
+                                        oh,
+                                        char_scale_x,
+                                        char_scale_y,
+                                        char_rotate,
+                                    ),
+                                opacity,
+                                blend: BlendMode::Alpha,
+                                color: ColorFilter {
+                                    multiply: g_shadow_c,
+                                    grayscale: false,
+                                    negative: false,
+                                },
+                                clip: ClipRect {
+                                    uv_offset: [
+                                        slot.atlas_x as f32 / ATLAS_SZ as f32,
+                                        slot.atlas_y as f32 / ATLAS_SZ as f32,
+                                    ],
+                                    uv_scale: [
+                                        slot.atlas_w as f32 / ATLAS_SZ as f32,
+                                        slot.atlas_h as f32 / ATLAS_SZ as f32,
+                                    ],
+                                    quad_size: [ow, oh],
+                                },
+                                clip_bounds: None,
+                                shader: None,
+                                mesh: None,
+                                stencil: None,
+                                native_emote: None,
+                            });
+                        } else {
+                            shadows.push(DrawCommand {
+                                texture: tex,
+                                size: TextureInfo {
+                                    width: ATLAS_SZ,
+                                    height: ATLAS_SZ,
+                                },
+                                transform: page_transform
+                                    * char_quad_transform(
+                                        pos_x + shadow_size,
+                                        pos_y + shadow_size,
+                                        g.width,
+                                        g.height,
+                                        char_scale_x,
+                                        char_scale_y,
+                                        char_rotate,
+                                    ),
+                                opacity,
+                                blend: BlendMode::Alpha,
+                                color: ColorFilter {
+                                    multiply: g_shadow_c,
+                                    grayscale: false,
+                                    negative: false,
+                                },
+                                clip: clip.clone(),
+                                clip_bounds: None,
+                                shader: None,
+                                mesh: None,
+                                stencil: None,
+                                native_emote: None,
+                            });
+                        }
                     }
 
-                    let base = DrawCommand {
+                    if outline_size > 0.0 {
+                        if let Some((slot, otex)) = outline_slot {
+                            let ow = g.width + slot.pad_logical_x * 2.0;
+                            let oh = g.height + slot.pad_logical_y * 2.0;
+                            outlines.push(DrawCommand {
+                                texture: otex,
+                                size: TextureInfo {
+                                    width: ATLAS_SZ,
+                                    height: ATLAS_SZ,
+                                },
+                                transform: page_transform
+                                    * char_quad_transform(
+                                        pos_x - slot.pad_logical_x,
+                                        pos_y - slot.pad_logical_y,
+                                        ow,
+                                        oh,
+                                        char_scale_x,
+                                        char_scale_y,
+                                        char_rotate,
+                                    ),
+                                opacity,
+                                blend: BlendMode::Alpha,
+                                color: ColorFilter {
+                                    multiply: g_outline_c,
+                                    grayscale: false,
+                                    negative: false,
+                                },
+                                clip: ClipRect {
+                                    uv_offset: [
+                                        slot.atlas_x as f32 / ATLAS_SZ as f32,
+                                        slot.atlas_y as f32 / ATLAS_SZ as f32,
+                                    ],
+                                    uv_scale: [
+                                        slot.atlas_w as f32 / ATLAS_SZ as f32,
+                                        slot.atlas_h as f32 / ATLAS_SZ as f32,
+                                    ],
+                                    quad_size: [ow, oh],
+                                },
+                                clip_bounds: None,
+                                shader: None,
+                                mesh: None,
+                                stencil: None,
+                                native_emote: None,
+                            });
+                        } else {
+                            for &(ox, oy) in &OUTLINE_FALLBACK_OFFSETS {
+                                outlines.push(DrawCommand {
+                                    texture: tex,
+                                    size: TextureInfo {
+                                        width: ATLAS_SZ,
+                                        height: ATLAS_SZ,
+                                    },
+                                    transform: page_transform
+                                        * char_quad_transform(
+                                            pos_x + ox * outline_size,
+                                            pos_y + oy * outline_size,
+                                            g.width,
+                                            g.height,
+                                            char_scale_x,
+                                            char_scale_y,
+                                            char_rotate,
+                                        ),
+                                    opacity,
+                                    blend: BlendMode::Alpha,
+                                    color: ColorFilter {
+                                        multiply: g_outline_c,
+                                        grayscale: false,
+                                        negative: false,
+                                    },
+                                    clip: clip.clone(),
+                                    clip_bounds: None,
+                                    shader: None,
+                                    mesh: None,
+                                    stencil: None,
+                                    native_emote: None,
+                                });
+                            }
+                        }
+                    }
+
+                    fills.push(DrawCommand {
                         texture: tex,
                         size: TextureInfo {
                             width: ATLAS_SZ,
                             height: ATLAS_SZ,
                         },
                         transform: page_transform * base_transform,
-                        opacity: char_alpha * page_alpha,
+                        opacity,
                         blend: BlendMode::Alpha,
                         color: ColorFilter {
                             multiply: g_color,
                             grayscale: false,
                             negative: false,
                         },
-                        clip: clip.clone(),
+                        clip,
                         clip_bounds: None,
                         shader: None,
                         mesh: None,
                         stencil: None,
                         native_emote: None,
-                    };
-                    if has_shadow {
-                        let mut sc = base.clone();
-                        let sd = ly.font.shadow_size.unwrap_or(2.0);
-                        sc.color.multiply = g_shadow_c;
-                        sc.transform = page_transform
-                            * Affine2::from_translation(Vec2::new(pos_x + sd, pos_y + sd));
-                        v.push(sc);
-                    }
-                    if has_outline {
-                        let os = ly.font.outline_size.unwrap_or(1.0);
-                        for &(ox, oy) in &OUTLINE_OFFSETS {
-                            let mut ocp = base.clone();
-                            ocp.color.multiply = g_outline_c;
-                            ocp.transform = page_transform
-                                * Affine2::from_translation(Vec2::new(
-                                    pos_x + ox * os,
-                                    pos_y + oy * os,
-                                ));
-                            v.push(ocp);
-                        }
-                    }
-                    v.push(base);
+                    });
                 }
             }
 
-            // ── 注音（ruby）绘制：居中排在正文区间上方 ──
+            // ── 注音（ruby）绘制：居中排在正文区间上方，同样遵循阴影→描边→填充顺序 ──
+            let mut ruby_shadows = Vec::new();
+            let mut ruby_outlines = Vec::new();
+            let mut ruby_fills = Vec::new();
             for r in &ly.rubies {
                 if r.glyphs.is_empty() || r.end > laid.len() || r.start >= r.end {
                     continue;
@@ -1370,6 +1921,9 @@ impl TextRenderer for GlyphTextRenderer {
                 }
                 // 注音区间不可拆行（keep_ranges），因此整段在同一行
                 let line = laid[r.start].line;
+                if line_overflows_box(ly, metrics, line) {
+                    continue;
+                }
                 let base_x0 = laid[r.start].x;
                 let last = r.end - 1;
                 let base_x1 = laid[last].x + ly.text_buffer[last].advance_x;
@@ -1385,17 +1939,170 @@ impl TextRenderer for GlyphTextRenderer {
                     else {
                         continue;
                     };
-                    v.push(DrawCommand {
+                    let rx_pos = ly.left + gx + g.offset_x + ruby_outline_size;
+                    let ry_pos = ruby_top + g.offset_y + ruby_outline_size;
+                    let clip = ClipRect {
+                        uv_offset: [g.atlas_x / ATLAS_SZ as f32, g.atlas_y / ATLAS_SZ as f32],
+                        uv_scale: [g.atlas_w / ATLAS_SZ as f32, g.atlas_h / ATLAS_SZ as f32],
+                        quad_size: [g.width, g.height],
+                    };
+                    let outline_slot = if ruby_outline_size > 0.0 {
+                        outline_cache_key(g, ruby_outline_size)
+                            .and_then(|key| self.outline_cache.get(&key).copied())
+                            .and_then(|slot| {
+                                textures
+                                    .get(slot.page)
+                                    .copied()
+                                    .flatten()
+                                    .map(|(otex, _)| (slot, otex))
+                            })
+                    } else {
+                        None
+                    };
+                    if ruby_shadow_size > 0.0 {
+                        if let Some((slot, otex)) = outline_slot {
+                            let ow = g.width + slot.pad_logical_x * 2.0;
+                            let oh = g.height + slot.pad_logical_y * 2.0;
+                            ruby_shadows.push(DrawCommand {
+                                texture: otex,
+                                size: TextureInfo {
+                                    width: ATLAS_SZ,
+                                    height: ATLAS_SZ,
+                                },
+                                transform: page_transform
+                                    * Affine2::from_translation(Vec2::new(
+                                        rx_pos - slot.pad_logical_x + ruby_shadow_size,
+                                        ry_pos - slot.pad_logical_y + ruby_shadow_size,
+                                    )),
+                                opacity: page_alpha,
+                                blend: BlendMode::Alpha,
+                                color: ColorFilter {
+                                    multiply: shadow_c,
+                                    grayscale: false,
+                                    negative: false,
+                                },
+                                clip: ClipRect {
+                                    uv_offset: [
+                                        slot.atlas_x as f32 / ATLAS_SZ as f32,
+                                        slot.atlas_y as f32 / ATLAS_SZ as f32,
+                                    ],
+                                    uv_scale: [
+                                        slot.atlas_w as f32 / ATLAS_SZ as f32,
+                                        slot.atlas_h as f32 / ATLAS_SZ as f32,
+                                    ],
+                                    quad_size: [ow, oh],
+                                },
+                                clip_bounds: None,
+                                shader: None,
+                                mesh: None,
+                                stencil: None,
+                                native_emote: None,
+                            });
+                        } else {
+                            ruby_shadows.push(DrawCommand {
+                                texture: tex,
+                                size: TextureInfo {
+                                    width: ATLAS_SZ,
+                                    height: ATLAS_SZ,
+                                },
+                                transform: page_transform
+                                    * Affine2::from_translation(Vec2::new(
+                                        rx_pos + ruby_shadow_size,
+                                        ry_pos + ruby_shadow_size,
+                                    )),
+                                opacity: page_alpha,
+                                blend: BlendMode::Alpha,
+                                color: ColorFilter {
+                                    multiply: shadow_c,
+                                    grayscale: false,
+                                    negative: false,
+                                },
+                                clip: clip.clone(),
+                                clip_bounds: None,
+                                shader: None,
+                                mesh: None,
+                                stencil: None,
+                                native_emote: None,
+                            });
+                        }
+                    }
+                    if ruby_outline_size > 0.0 {
+                        if let Some((slot, otex)) = outline_slot {
+                            let ow = g.width + slot.pad_logical_x * 2.0;
+                            let oh = g.height + slot.pad_logical_y * 2.0;
+                            ruby_outlines.push(DrawCommand {
+                                texture: otex,
+                                size: TextureInfo {
+                                    width: ATLAS_SZ,
+                                    height: ATLAS_SZ,
+                                },
+                                transform: page_transform
+                                    * Affine2::from_translation(Vec2::new(
+                                        rx_pos - slot.pad_logical_x,
+                                        ry_pos - slot.pad_logical_y,
+                                    )),
+                                opacity: page_alpha,
+                                blend: BlendMode::Alpha,
+                                color: ColorFilter {
+                                    multiply: oc,
+                                    grayscale: false,
+                                    negative: false,
+                                },
+                                clip: ClipRect {
+                                    uv_offset: [
+                                        slot.atlas_x as f32 / ATLAS_SZ as f32,
+                                        slot.atlas_y as f32 / ATLAS_SZ as f32,
+                                    ],
+                                    uv_scale: [
+                                        slot.atlas_w as f32 / ATLAS_SZ as f32,
+                                        slot.atlas_h as f32 / ATLAS_SZ as f32,
+                                    ],
+                                    quad_size: [ow, oh],
+                                },
+                                clip_bounds: None,
+                                shader: None,
+                                mesh: None,
+                                stencil: None,
+                                native_emote: None,
+                            });
+                        } else {
+                            for &(ox, oy) in &OUTLINE_FALLBACK_OFFSETS {
+                                ruby_outlines.push(DrawCommand {
+                                    texture: tex,
+                                    size: TextureInfo {
+                                        width: ATLAS_SZ,
+                                        height: ATLAS_SZ,
+                                    },
+                                    transform: page_transform
+                                        * Affine2::from_translation(Vec2::new(
+                                            rx_pos + ox * ruby_outline_size,
+                                            ry_pos + oy * ruby_outline_size,
+                                        )),
+                                    opacity: page_alpha,
+                                    blend: BlendMode::Alpha,
+                                    color: ColorFilter {
+                                        multiply: oc,
+                                        grayscale: false,
+                                        negative: false,
+                                    },
+                                    clip: clip.clone(),
+                                    clip_bounds: None,
+                                    shader: None,
+                                    mesh: None,
+                                    stencil: None,
+                                    native_emote: None,
+                                });
+                            }
+                        }
+                    }
+                    ruby_fills.push(DrawCommand {
                         texture: tex,
                         size: TextureInfo {
                             width: ATLAS_SZ,
                             height: ATLAS_SZ,
                         },
                         transform: page_transform
-                            * Affine2::from_translation(Vec2::new(
-                                ly.left + gx + g.offset_x,
-                                ruby_top + g.offset_y,
-                            )),
+                            * Affine2::from_translation(Vec2::new(rx_pos, ry_pos)),
                         opacity: page_alpha,
                         blend: BlendMode::Alpha,
                         color: ColorFilter {
@@ -1403,11 +2110,7 @@ impl TextRenderer for GlyphTextRenderer {
                             grayscale: false,
                             negative: false,
                         },
-                        clip: ClipRect {
-                            uv_offset: [g.atlas_x / ATLAS_SZ as f32, g.atlas_y / ATLAS_SZ as f32],
-                            uv_scale: [g.atlas_w / ATLAS_SZ as f32, g.atlas_h / ATLAS_SZ as f32],
-                            quad_size: [g.width, g.height],
-                        },
+                        clip,
                         clip_bounds: None,
                         shader: None,
                         mesh: None,
@@ -1416,6 +2119,21 @@ impl TextRenderer for GlyphTextRenderer {
                     });
                 }
             }
+
+            let mut v = Vec::with_capacity(
+                shadows.len()
+                    + outlines.len()
+                    + fills.len()
+                    + ruby_shadows.len()
+                    + ruby_outlines.len()
+                    + ruby_fills.len(),
+            );
+            v.extend(shadows);
+            v.extend(outlines);
+            v.extend(fills);
+            v.extend(ruby_shadows);
+            v.extend(ruby_outlines);
+            v.extend(ruby_fills);
 
             // ── link type=0 hover 强调：白色方形板加法合成叠加 ──
             if links_enabled
@@ -1492,6 +2210,26 @@ impl TextRenderer for GlyphTextRenderer {
             crate::text::render::ScetweenSetMode::Add => {
                 // add：追加配置，不替换现有的。
                 layer.scetween.push(config);
+            }
+        }
+        // Changing scetween on a layer whose current page is already revealed
+        // must keep reveal_clock_ms past the new duration so already-shown
+        // glyphs do not retroactively revert to start alpha/offset.
+        if !layer.reveal_pending && !layer.text_buffer.is_empty() {
+            let char_count = layer.text_buffer.len();
+            let max_total: u64 = layer
+                .scetween
+                .iter()
+                .filter(|c| c.mode.is_entrance() != layer.text_hidden)
+                .map(|c| {
+                    (char_count.saturating_sub(1) as u64)
+                        .saturating_mul(c.delay_per_char)
+                        .saturating_add(c.time_per_char)
+                })
+                .max()
+                .unwrap_or(0);
+            if layer.reveal_clock_ms < max_total {
+                layer.reveal_clock_ms = max_total;
             }
         }
     }
@@ -2471,6 +3209,64 @@ mod tests {
         assert_eq!(off.0, 0.0, "槽位 0 的字符在 50ms 时已完成");
     }
 
+    #[test]
+    fn appending_text_rearms_reveal_and_scetween_update_preserves_completed_clock() {
+        let mut renderer = GlyphTextRenderer::new();
+        renderer.set_scetween(ScetweenConfig {
+            param: Some("alpha".into()),
+            diff: Some(-255.0),
+            delay_per_char: 20,
+            time_per_char: 0,
+            ..Default::default()
+        });
+        {
+            let layer = renderer.font_state_mut().active_layer_mut();
+            layer.text_buffer = glyphs("AB");
+            layer.reveal_pending = true;
+            layer.reveal_index = 0;
+            layer.reveal_clock_ms = 0;
+        }
+        renderer.advance_reveal(100);
+        assert!(renderer.is_reveal_complete());
+        assert_eq!(
+            renderer.font_state().layers[super::DEFAULT_MESSAGE_LAYER].reveal_index,
+            2
+        );
+
+        // Append glyphs to a layer whose earlier prefix already finished revealing.
+        // Without a loaded font, simulate push_text's non-empty append via push_line_break
+        // plus direct glyph append with push_text semantics.
+        renderer.push_line_break();
+        {
+            let layer = renderer.font_state_mut().active_layer_mut();
+            let was_empty = layer.text_buffer.is_empty();
+            assert!(!was_empty);
+            layer.reveal_pending = true;
+            layer.text_buffer.extend(glyphs("CD"));
+        }
+        assert!(!renderer.is_reveal_complete());
+        renderer.advance_reveal(200);
+        assert!(renderer.is_reveal_complete());
+        assert_eq!(
+            renderer.font_state().layers[super::DEFAULT_MESSAGE_LAYER].reveal_index,
+            5
+        );
+
+        // Updating scetween on an already-revealed page must keep reveal_clock_ms >= max_total
+        // so characters beyond index 0 do not revert to alpha 0.
+        renderer.font_state_mut().active_layer_mut().reveal_clock_ms = 0;
+        renderer.set_scetween(ScetweenConfig {
+            param: Some("alpha".into()),
+            diff: Some(-255.0),
+            delay_per_char: 30,
+            time_per_char: 10,
+            ..Default::default()
+        });
+        let layer = &renderer.font_state().layers[super::DEFAULT_MESSAGE_LAYER];
+        let off = scetween_char_offset(&layer.scetween, 4, layer.reveal_clock_ms, false);
+        assert_eq!(off.5, 1.0, "completed text must stay opaque after scetween update");
+    }
+
     // ── ruby ──
 
     #[test]
@@ -2706,8 +3502,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn rasterize_glyph_preserves_whitespace_advance_without_atlas_quad() {
+    fn synthetic_test_font() -> Vec<u8> {
         fn put16(data: &mut [u8], at: usize, value: u16) {
             data[at..at + 2].copy_from_slice(&value.to_be_bytes());
         }
@@ -2757,7 +3552,12 @@ mod tests {
             font.extend_from_slice(&table);
             font.resize(font.len().next_multiple_of(4), 0);
         }
+        font
+    }
 
+    #[test]
+    fn rasterize_glyph_preserves_whitespace_advance_without_atlas_quad() {
+        let font = synthetic_test_font();
         let mut r = GlyphTextRenderer::new();
         r.set_font(&font).unwrap();
         r.push_text("A B", false);
@@ -2775,6 +3575,246 @@ mod tests {
         assert_eq!(layer.text_buffer[1].width, 0.0);
         let laid = layout_glyphs(&layer.text_buffer, 500.0, &TextLayoutConfig::default(), &[]);
         assert!(laid[2].x > laid[0].x + layer.text_buffer[0].advance_x);
+    }
+
+    #[test]
+    fn circular_outline_dilation_covers_cardinal_and_diagonal_directions() {
+        // 1x1 solid pixel dilated by radius 2.0 must cover N/S/E/W at distance 2
+        // as well as diagonals without leaving cardinal gaps.
+        let (ow, oh, px, py, out) = super::dilate_alpha_circular(&[255], 1, 1, 2.0, 2.0);
+        let at = |dx: i32, dy: i32| -> u8 {
+            out[((py as i32 + dy) as u32 * ow + (px as i32 + dx) as u32) as usize]
+        };
+        assert_eq!(at(0, 0), 255);
+        for &(dx, dy) in &[(-2, 0), (2, 0), (0, -2), (0, 2)] {
+            assert!(
+                at(dx, dy) >= 120,
+                "cardinal offset ({dx},{dy}) must be covered, got {}",
+                at(dx, dy)
+            );
+        }
+        for &(dx, dy) in &[(-1, -1), (1, -1), (-1, 1), (1, 1)] {
+            assert_eq!(at(dx, dy), 255, "inner diagonal ({dx},{dy}) must be solid");
+        }
+        assert_eq!(at(px as i32, py as i32), 0, "far corner outside circle must stay empty");
+        assert_eq!((ow, oh), (1 + 2 * px, 1 + 2 * py));
+    }
+
+    struct RecordingProvider {
+        next_id: u64,
+        textures: HashMap<String, (TextureId, crate::render_pipeline::draw::TextureInfo)>,
+    }
+
+    impl RecordingProvider {
+        fn new() -> Self {
+            Self {
+                next_id: 0,
+                textures: HashMap::new(),
+            }
+        }
+    }
+
+    impl crate::render_pipeline::draw::TextureProvider for RecordingProvider {
+        fn resolve(
+            &mut self,
+            path: &str,
+        ) -> Option<(TextureId, crate::render_pipeline::draw::TextureInfo)> {
+            self.textures.get(path).copied()
+        }
+        fn upload_rgba(
+            &mut self,
+            key: &str,
+            width: u32,
+            height: u32,
+            rgba: &[u8],
+        ) -> Option<(TextureId, crate::render_pipeline::draw::TextureInfo)> {
+            self.upload_rgba_render_only(key, width, height, rgba)
+        }
+        fn upload_rgba_render_only(
+            &mut self,
+            key: &str,
+            width: u32,
+            height: u32,
+            _rgba: &[u8],
+        ) -> Option<(TextureId, crate::render_pipeline::draw::TextureInfo)> {
+            let entry = *self.textures.entry(key.to_string()).or_insert_with(|| {
+                self.next_id += 1;
+                (
+                    TextureId(self.next_id),
+                    crate::render_pipeline::draw::TextureInfo { width, height },
+                )
+            });
+            Some(entry)
+        }
+    }
+
+    #[test]
+    fn outline_and_shadow_emit_layered_cached_circular_quads() {
+        let font = synthetic_test_font();
+        let mut r = GlyphTextRenderer::with_atlas_density(4, 2);
+        r.set_font(&font).unwrap();
+        r.apply_font_settings(&HashMap::from([
+            ("size".into(), "40".into()),
+            ("color".into(), "0xffffff".into()),
+            ("outline".into(), "2".into()),
+            ("outlinecolor".into(), "0x34210d".into()),
+            ("shadow".into(), "2".into()),
+            ("shadowcolor".into(), "0xbfb9ce".into()),
+        ]));
+        r.push_text("AB", false);
+
+        let mut provider = RecordingProvider::new();
+        let cmds = r.build_text_commands(&mut provider);
+        let layer_cmds = cmds.get(super::DEFAULT_MESSAGE_LAYER).unwrap();
+        // 2 glyphs x (1 shadow + 1 circular outline + 1 fill) = 6 commands total
+        // (not 2 x (1 + 4 + 1) = 12).
+        assert_eq!(layer_cmds.len(), 6);
+        let shadow_color = super::parse("0xbfb9ce");
+        let outline_color = super::parse("0x34210d");
+        let fill_color = super::parse("0xffffff");
+        // Strict layered ordering: all shadows -> all outlines -> all fills.
+        assert_eq!(layer_cmds[0].color.multiply, shadow_color);
+        assert_eq!(layer_cmds[1].color.multiply, shadow_color);
+        assert_eq!(layer_cmds[2].color.multiply, outline_color);
+        assert_eq!(layer_cmds[3].color.multiply, outline_color);
+        assert_eq!(layer_cmds[4].color.multiply, fill_color);
+        assert_eq!(layer_cmds[5].color.multiply, fill_color);
+        // Shadow uses the expanded outline silhouette (same quad_size as outline, larger than fill).
+        assert_eq!(layer_cmds[0].clip.quad_size, layer_cmds[2].clip.quad_size);
+        assert!(layer_cmds[2].clip.quad_size[0] > layer_cmds[4].clip.quad_size[0]);
+        assert!(layer_cmds[2].clip.quad_size[1] > layer_cmds[4].clip.quad_size[1]);
+        // Explicit outline=0 disables outline even if legacy style still mentions "outline".
+        r.apply_font_settings(&HashMap::from([
+            ("style".into(), "outline,shadow".into()),
+            ("outline".into(), "0".into()),
+            ("shadow".into(), "0".into()),
+        ]));
+        let cmds_disabled = r.build_text_commands(&mut provider);
+        assert_eq!(cmds_disabled[super::DEFAULT_MESSAGE_LAYER].len(), 2);
+    }
+
+    #[test]
+    fn outline_shadow_and_kerning_match_artemis_advance_and_line_metrics() {
+        let font = synthetic_test_font();
+        let mut r = GlyphTextRenderer::new();
+        r.set_font(&font).unwrap();
+
+        // Style A: outline=2, shadow=0, kerning=-2 (e.g. Seijo adv01 with outline ON)
+        r.apply_font_settings(&HashMap::from([
+            ("size".into(), "52".into()),
+            ("outline".into(), "2".into()),
+            ("shadow".into(), "0".into()),
+            ("kerning".into(), "-2".into()),
+            ("spacetop".into(), "0".into()),
+            ("spacebottom".into(), "-6".into()),
+        ]));
+        r.push_text("A B", false);
+        let layer_on = r.font_state().layers[super::DEFAULT_MESSAGE_LAYER].clone();
+        let metrics_on = text_line_metrics(&layer_on.font, 52.0);
+
+        // Style B: outline=0, shadow=0, kerning=+2, spacetop=+2, spacebottom=-4
+        // (exact compensation boot.lua applies when the user disables outline)
+        r.push_page_break(None);
+        r.apply_font_settings(&HashMap::from([
+            ("size".into(), "52".into()),
+            ("outline".into(), "0".into()),
+            ("shadow".into(), "0".into()),
+            ("kerning".into(), "2".into()),
+            ("spacetop".into(), "2".into()),
+            ("spacebottom".into(), "-4".into()),
+        ]));
+        r.push_text("A B", false);
+        let layer_off = r.font_state().layers[super::DEFAULT_MESSAGE_LAYER].clone();
+        let metrics_off = text_line_metrics(&layer_off.font, 52.0);
+
+        // Inked glyph advance and line metrics must stay identical across outline toggle.
+        assert!(
+            (layer_on.text_buffer[0].advance_x - layer_off.text_buffer[0].advance_x).abs() < 1e-4,
+            "outline ON ({}) vs OFF ({}) advance mismatch",
+            layer_on.text_buffer[0].advance_x,
+            layer_off.text_buffer[0].advance_x
+        );
+        assert_eq!(metrics_on.body_top, metrics_off.body_top);
+        assert_eq!(metrics_on.line_height, metrics_off.line_height);
+        // Whitespace glyph does not receive outline expansion (only kerning).
+        assert!(
+            layer_off.text_buffer[1].advance_x > layer_on.text_buffer[1].advance_x,
+            "whitespace must only apply kerning, not 2*outline expansion"
+        );
+    }
+
+    #[test]
+    fn ruby_outline_and_shadow_emit_layered_commands() {
+        let font = synthetic_test_font();
+        let mut r = GlyphTextRenderer::with_atlas_density(4, 2);
+        r.set_font(&font).unwrap();
+        r.apply_font_settings(&HashMap::from([
+            ("size".into(), "40".into()),
+            ("rubysize".into(), "18".into()),
+            ("rubyoutline".into(), "1".into()),
+            ("rubyshadow".into(), "1".into()),
+            ("outlinecolor".into(), "0x34210d".into()),
+            ("shadowcolor".into(), "0xbfb9ce".into()),
+        ]));
+        r.ruby_start("B");
+        r.push_text("A", false);
+        r.ruby_end();
+
+        let mut provider = RecordingProvider::new();
+        let cmds = r.build_text_commands(&mut provider);
+        let layer_cmds = &cmds[super::DEFAULT_MESSAGE_LAYER];
+        // 1 body fill + 1 ruby shadow + 1 ruby outline + 1 ruby fill = 4 commands.
+        assert_eq!(layer_cmds.len(), 4);
+        assert_eq!(layer_cmds[1].color.multiply, super::parse("0xbfb9ce"));
+        assert_eq!(layer_cmds[2].color.multiply, super::parse("0x34210d"));
+        assert_eq!(layer_cmds[3].color.multiply, [1.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn overflow_one_clips_lines_exceeding_height_while_keeping_first_line() {
+        let font = synthetic_test_font();
+        let mut r = GlyphTextRenderer::with_atlas_density(4, 2);
+        r.set_font(&font).unwrap();
+        // Match Sextet save-card metrics: size=20, spacebottom=-4 -> line_height=16, height=40.
+        // Line 0 (16 <= 40) & Line 1 (32 <= 40) fit; Line 2 (48 > 40) overflows and must be ignored.
+        r.apply_font_settings(&HashMap::from([
+            ("size".into(), "20".into()),
+            ("width".into(), "170".into()),
+            ("height".into(), "40".into()),
+            ("spacebottom".into(), "-4".into()),
+            ("overflow".into(), "1".into()),
+        ]));
+        r.push_text("AA", false);
+        r.push_line_break();
+        r.push_text("BB", false);
+        r.push_line_break();
+        r.push_text("AA", false);
+
+        let mut provider = RecordingProvider::new();
+        let cmds = r.build_text_commands(&mut provider);
+        assert_eq!(
+            cmds[super::DEFAULT_MESSAGE_LAYER].len(),
+            4,
+            "overflow=\"1\" must clip line 2 beyond height=40 (keeping only 4 glyphs on lines 0..1)"
+        );
+
+        // Without overflow="1", all 3 lines render.
+        r.apply_font_settings(&HashMap::from([("overflow".into(), "0".into())]));
+        let cmds_unclipped = r.build_text_commands(&mut provider);
+        assert_eq!(cmds_unclipped[super::DEFAULT_MESSAGE_LAYER].len(), 6);
+
+        // Tight single-line box (height < size) with overflow="1" must never clip line 0.
+        r.push_page_break(None);
+        r.apply_font_settings(&HashMap::from([
+            ("size".into(), "20".into()),
+            ("height".into(), "12".into()),
+            ("overflow".into(), "1".into()),
+        ]));
+        r.push_text("AA", false);
+        r.push_line_break();
+        r.push_text("BB", false);
+        let cmds_single = r.build_text_commands(&mut provider);
+        assert_eq!(cmds_single[super::DEFAULT_MESSAGE_LAYER].len(), 2);
     }
 }
 

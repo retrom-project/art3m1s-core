@@ -105,14 +105,15 @@ fn visit(
     let world = parent_transform * local;
     let intermediate_mode = props.intermediate_render.unwrap_or(0);
     let intermediate_render = intermediate_mode != 0;
-    // 中间渲染层的自身效果必须在子树合成后应用一次。把 alpha 乘到每个子层会让
-    // 眼睛/嘴/脸等重叠区域重复透出底层，结果与 Artemis 的组渲染不同。
-    let opacity = parent_opacity
-        * if intermediate_render {
-            1.0
-        } else {
-            props.opacity()
-        };
+    // 中间渲染层的自身与祖先不透明度必须在子树合成后应用一次。把父级或自身
+    // alpha 乘到每个子层会让立绘底图与表情差分等重叠区域重复透出底层，结果与
+    // Artemis 的组渲染不同。
+    let group_opacity = parent_opacity * props.opacity();
+    let opacity = if intermediate_render {
+        1.0
+    } else {
+        group_opacity
+    };
     let clip_bounds = subtree_clip_bounds(&props, world, parent_clip, provider);
     let children = scene.children(id);
     let local_shader = declared_shader(scene, &props, provider);
@@ -291,7 +292,7 @@ fn visit(
         if end > group_start {
             let color = color_filter(&props);
             let uniforms = BTreeMap::from([
-                ("alpha".to_string(), vec![props.opacity()]),
+                ("alpha".to_string(), vec![group_opacity]),
                 ("colorMultiply".to_string(), color.multiply.to_vec()),
                 (
                     "grayscale".to_string(),
@@ -668,6 +669,56 @@ mod tests {
         let frame = build_frame(&scene, 0, &mut provider, None);
         assert!(frame.shader_groups.is_empty());
         assert!((frame.commands[0].opacity - 128.0 / 255.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn intermediate_render_applies_ancestor_alpha_once_on_group_composite() {
+        let mut scene = Scene::new();
+        scene.set_props("1", &raw(&[("alpha", "128")]));
+        scene.set_props("1.base", &raw(&[("intermediate_render", "1")]));
+        scene.create("1.base.0", Some("body".into()));
+        scene.create("1.base.1", Some("face".into()));
+
+        let mut provider = MockProvider::new();
+        let frame = build_frame(&scene, 0, &mut provider, None);
+        assert_eq!(frame.commands.len(), 2);
+        // 子层在离屏 FBO 内以 1.0 不透明度合成，避免重叠区域二次混合出现接缝。
+        assert!(frame.commands.iter().all(|cmd| cmd.opacity == 1.0));
+        assert_eq!(frame.shader_groups.len(), 1);
+        let group = &frame.shader_groups[0];
+        assert_eq!(
+            group.effect.name,
+            crate::render_pipeline::shader::GROUP_COMPOSITE_SHADER
+        );
+        assert!((group.effect.uniforms["alpha"][0] - 128.0 / 255.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn nested_intermediate_render_groups_compose_ancestor_alpha_without_double_applying() {
+        let mut scene = Scene::new();
+        scene.set_props("1", &raw(&[("alpha", "128")]));
+        scene.set_props(
+            "1.outer",
+            &raw(&[("intermediate_render", "1"), ("alpha", "128")]),
+        );
+        scene.set_props(
+            "1.outer.inner",
+            &raw(&[("intermediate_render", "1"), ("alpha", "64")]),
+        );
+        scene.create("1.outer.inner.0", Some("body".into()));
+        scene.create("1.outer.inner.1", Some("face".into()));
+
+        let mut provider = MockProvider::new();
+        let frame = build_frame(&scene, 0, &mut provider, None);
+        assert_eq!(frame.commands.len(), 2);
+        assert!(frame.commands.iter().all(|cmd| cmd.opacity == 1.0));
+        assert_eq!(frame.shader_groups.len(), 2);
+        // 内层先入表，外层后入表。
+        let inner = &frame.shader_groups[0];
+        let outer = &frame.shader_groups[1];
+        assert!((inner.effect.uniforms["alpha"][0] - 64.0 / 255.0).abs() < 1e-6);
+        let expected_outer = (128.0 / 255.0) * (128.0 / 255.0);
+        assert!((outer.effect.uniforms["alpha"][0] - expected_outer).abs() < 1e-6);
     }
 
     #[test]

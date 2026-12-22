@@ -13,8 +13,18 @@ impl CoreRuntime {
     ) {
         crate::core_debug!("[dialog] show title={title:?} message={message:?}");
         let initial_text = textfield
-            .and_then(|name| self.interpreter.get_variable(name))
-            .map(|value| value.as_string())
+            .map(|name| {
+                let current = self
+                    .interpreter
+                    .get_variable(name)
+                    .map(|value| value.as_string())
+                    .unwrap_or_default();
+                if current.is_empty() && !message.is_empty() {
+                    message.to_owned()
+                } else {
+                    current
+                }
+            })
             .unwrap_or_default();
 
         if self.pending_dialog.is_some() {

@@ -697,7 +697,7 @@ impl SceneIo {
             .saturating_add((monotonic_ns - origin) / 1_000_000);
         let completed: Vec<TweenHandler> = {
             let mut scene = self.scene.lock().unwrap();
-            let delta_ms = elapsed_ms - scene.compositor.clock_ms();
+            let delta_ms = elapsed_ms.saturating_sub(scene.compositor.clock_ms());
             scene.dirty |= scene.compositor.advance(delta_ms);
             scene.dirty |= scene.text.advance(delta_ms);
             scene.dirty |= scene.emote.advance(delta_ms);
@@ -760,6 +760,7 @@ impl SceneIo {
         self.clock_base_ms = scene.compositor.clock_ms();
         self.clock_origin_ns = frame.map(|frame| frame.monotonic_ns);
         scene.group_sync_layers.clear();
+        scene.pending_sync_layer_events.clear();
         scene.video_frames.clear();
         scene.pending_video_frames.clear();
         scene.edited = edits;
@@ -793,6 +794,7 @@ impl SceneIo {
             scene.emote.clear();
             scene.shaders = Default::default();
             scene.group_sync_layers.clear();
+            scene.pending_sync_layer_events.clear();
             scene.script_status = 0;
             scene.script_status_override = None;
             scene.script_forced_stop = false;
@@ -1122,7 +1124,19 @@ impl EngineCallbacks for SceneCallbacks {
         width: u32,
         height: u32,
     ) -> asb_interpreter::Result<bool> {
-        self.create_emote_model(id, file, bytes, [width, height])
+        self.create_emote_model(id, file, bytes, [width, height], true)
+    }
+
+    fn create_emote_layer_from_bytes_with_progress(
+        &self,
+        id: &str,
+        file: &str,
+        bytes: Vec<u8>,
+        width: u32,
+        height: u32,
+        progress: bool,
+    ) -> asb_interpreter::Result<bool> {
+        self.create_emote_model(id, file, bytes, [width, height], progress)
     }
 
     fn get_emote_layer(&self, id: &str, next: bool) -> Option<bool> {
@@ -1136,6 +1150,22 @@ impl EngineCallbacks for SceneCallbacks {
         command: asb_interpreter::EmoteLayerCommand,
     ) -> asb_interpreter::Result<()> {
         self.update_emote_model(id, next, command)
+    }
+
+    fn emote_variable_count(&self, id: &str, next: bool) -> usize {
+        self.emote_model_variable_count(id, next)
+    }
+
+    fn emote_variable_label_at(&self, id: &str, next: bool, index: usize) -> String {
+        self.emote_model_variable_label_at(id, next, index)
+    }
+
+    fn emote_variable(&self, id: &str, next: bool, label: &str) -> f32 {
+        self.emote_model_variable(id, next, label)
+    }
+
+    fn is_emote_timeline_playing(&self, id: &str, next: bool, label: &str) -> bool {
+        self.emote_model_is_timeline_playing(id, next, label)
     }
 
     fn set_magic_path(&self, name: &str, path: &str) {

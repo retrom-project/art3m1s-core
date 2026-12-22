@@ -85,7 +85,11 @@ impl ScriptIoSession {
         let input_satisfied = !self.control.input_blocked(frame)
             && self.scene.as_ref().is_some_and(|scene| {
                 scene.with_input(|input| match &reason {
-                    WaitReason::Timed { input: 1, .. } => input.has_press(),
+                    WaitReason::Timed { input: 1, .. }
+                    | WaitReason::ScenarioTween { input: 1, .. } => {
+                        self.control.wants_advance(input, frame)
+                            || input.pressed_keys().next().is_some()
+                    }
                     WaitReason::Generic | WaitReason::Generic0 => {
                         self.control.wants_advance(input, frame)
                     }
@@ -119,7 +123,7 @@ impl ScriptIoSession {
             self.wait_start = Some((frame.id, frame.monotonic_ns));
             return Ok(Some(ScriptIoProgress::Event));
         }
-        let text_finished = matches!(reason, WaitReason::ScenarioTween { mode }
+        let text_finished = matches!(reason, WaitReason::ScenarioTween { mode, .. }
             if mode != 1 || self.scene.as_ref().is_none_or(|scene| scene.text_revealed()));
         if !input_satisfied
             && !elapsed
@@ -131,7 +135,9 @@ impl ScriptIoSession {
         {
             return Ok(Some(ScriptIoProgress::Event));
         }
-        if skipping && let Some(scene) = &self.scene {
+        if (skipping || (input_satisfied && matches!(reason, WaitReason::ScenarioTween { .. })))
+            && let Some(scene) = &self.scene
+        {
             scene.reveal_text();
         }
         self.resume_scenario()?;

@@ -308,9 +308,12 @@ pub struct ScriptIoSession {
     random_seed: u64,
     frame: Option<HostFrame>,
     frame_handler_due: bool,
+    frame_handler_running: bool,
+    frame_handler_tag_baseline: usize,
     was_click_wait: bool,
     pending_lifecycle_handlers: VecDeque<&'static str>,
     lifecycle_handler_running: bool,
+    lifecycle_handler_tag_baseline: usize,
     wait_start: Option<(u64, u64)>,
     event_filter: Option<EventFilterWork>,
     save_work: Option<SaveWork>,
@@ -385,9 +388,12 @@ impl ScriptIoSession {
             random_seed: 0,
             frame: None,
             frame_handler_due: false,
+            frame_handler_running: false,
+            frame_handler_tag_baseline: 0,
             was_click_wait: false,
             pending_lifecycle_handlers: VecDeque::new(),
             lifecycle_handler_running: false,
+            lifecycle_handler_tag_baseline: 0,
             wait_start: None,
             event_filter: None,
             save_work: None,
@@ -524,9 +530,12 @@ impl ScriptIoSession {
         self.scenario_event = None;
         self.frame = None;
         self.frame_handler_due = false;
+        self.frame_handler_running = false;
+        self.frame_handler_tag_baseline = 0;
         self.was_click_wait = false;
         self.pending_lifecycle_handlers.clear();
         self.lifecycle_handler_running = false;
+        self.lifecycle_handler_tag_baseline = 0;
         self.wait_start = None;
         self.event_filter = None;
         self.save_work = None;
@@ -653,9 +662,12 @@ impl ScriptIoSession {
         self.scenario_event = None;
         self.frame = None;
         self.frame_handler_due = false;
+        self.frame_handler_running = false;
+        self.frame_handler_tag_baseline = 0;
         self.was_click_wait = false;
         self.pending_lifecycle_handlers.clear();
         self.lifecycle_handler_running = false;
+        self.lifecycle_handler_tag_baseline = 0;
         self.wait_start = None;
         self.event_filter = None;
         self.save_work = None;
@@ -819,8 +831,25 @@ impl ScriptIoSession {
         self.numbered_load = None;
         self.wait_start = None;
         self.control.reset_wait();
+        let prev_wait_reason = self
+            .interpreter
+            .engine_context()
+            .lock()
+            .unwrap()
+            .wait_reason_info
+            .clone();
         self.interpreter.advance_line();
         self.sync_click_wait_edge();
+        // Preserve the ending wait's getScriptWaitReason() for onClickWaitOut
+        // (e.g. keyClickEnd() inspects getScriptWaitReason() to clear wait flags);
+        // interpreter.step() clears wait_reason_info once execution resumes.
+        if self
+            .pending_lifecycle_handlers
+            .back()
+            .is_some_and(|&h| h == "onClickWaitOut")
+        {
+            self.interpreter.engine_context().lock().unwrap().wait_reason_info = prev_wait_reason;
+        }
         Ok(())
     }
 
@@ -851,7 +880,10 @@ impl ScriptIoSession {
             self.scenario_event,
             Some(Event::Wait {
                 reason: asb_interpreter::event::WaitReason::Generic
-                    | asb_interpreter::event::WaitReason::Generic0,
+                    | asb_interpreter::event::WaitReason::Generic0
+                    | asb_interpreter::event::WaitReason::KeyWait { .. }
+                    | asb_interpreter::event::WaitReason::Timed { input: 1, .. }
+                    | asb_interpreter::event::WaitReason::ScenarioTween { input: 1, .. },
             })
         );
         if now == self.was_click_wait {
@@ -865,8 +897,8 @@ impl ScriptIoSession {
         });
     }
 
-    fn park_wait_if_handler_queued_tags(&mut self) -> Result<bool, ScriptIoError> {
-        let tags = self.interpreter.take_queued_tags();
+    fn park_wait_if_handler_queued_tags(&mut self, baseline: usize) -> Result<bool, ScriptIoError> {
+        let tags = self.interpreter.take_queued_tags_from(baseline);
         let has_stack_override = self
             .interpreter
             .engine_context()
@@ -1012,6 +1044,7 @@ impl ScriptIoSession {
         }
         if self.scenario_event.is_some()
             && !self.frame_handler_due
+            && !self.frame_handler_running
             && self.pending_lifecycle_handlers.is_empty()
             && !self.lifecycle_handler_running
             && self.interpreter.pending_host_io().is_none()
@@ -1261,8 +1294,19 @@ impl ScriptIoSession {
         }
         if self.lifecycle_handler_running && self.interpreter.pending_host_io().is_none() {
             self.lifecycle_handler_running = false;
+            let baseline = self.lifecycle_handler_tag_baseline;
+            self.lifecycle_handler_tag_baseline = 0;
             self.sync_script_status()?;
-            if self.park_wait_if_handler_queued_tags()? {
+            if self.park_wait_if_handler_queued_tags(baseline)? {
+                return Ok(ScenarioStep::Continue);
+            }
+        }
+        if self.frame_handler_running && self.interpreter.pending_host_io().is_none() {
+            self.frame_handler_running = false;
+            let baseline = self.frame_handler_tag_baseline;
+            self.frame_handler_tag_baseline = 0;
+            self.sync_script_status()?;
+            if self.park_wait_if_handler_queued_tags(baseline)? {
                 return Ok(ScenarioStep::Continue);
             }
         }
@@ -1287,29 +1331,37 @@ impl ScriptIoSession {
         }
         self.sync_script_status()?;
         while let Some(handler) = self.pending_lifecycle_handlers.pop_front() {
+            let baseline = self.interpreter.queued_tag_count();
             if self
                 .interpreter
                 .start_host_event_handler(handler, &Default::default())?
                 == IoProgress::Waiting
             {
                 self.lifecycle_handler_running = true;
+                self.lifecycle_handler_tag_baseline = baseline;
                 return self.interpreter_request();
             }
             self.sync_script_status()?;
-            if self.park_wait_if_handler_queued_tags()? {
+            if self.park_wait_if_handler_queued_tags(baseline)? {
                 return Ok(ScenarioStep::Continue);
             }
         }
         if self.frame_handler_due {
             self.frame_handler_due = false;
+            let baseline = self.interpreter.queued_tag_count();
             if self
                 .interpreter
                 .start_host_event_handler("onEnterFrame", &Default::default())?
                 == IoProgress::Waiting
             {
+                self.frame_handler_running = true;
+                self.frame_handler_tag_baseline = baseline;
                 return self.interpreter_request();
             }
             self.sync_script_status()?;
+            if self.park_wait_if_handler_queued_tags(baseline)? {
+                return Ok(ScenarioStep::Continue);
+            }
         }
         if self.interpreter.pending_host_io().is_some() {
             return self.interpreter_request();
@@ -2188,6 +2240,9 @@ impl ScriptIoSession {
         self.was_click_wait = false;
         self.pending_lifecycle_handlers.clear();
         self.lifecycle_handler_running = false;
+        self.lifecycle_handler_tag_baseline = 0;
+        self.frame_handler_running = false;
+        self.frame_handler_tag_baseline = 0;
         self.start_numbered_load_hook(file)
     }
 

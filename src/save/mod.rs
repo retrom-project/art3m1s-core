@@ -102,6 +102,8 @@ pub struct MessageTextSnapshot {
     pub active_layer: Option<String>,
     #[serde(default)]
     pub layers: Vec<MessageLayerTextSnapshot>,
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub glyph_config: std::collections::HashMap<String, String>,
 }
 
 /// 单个消息层的页首字体与再现标签。

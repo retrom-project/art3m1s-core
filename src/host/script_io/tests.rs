@@ -2547,9 +2547,9 @@ end)
     globals.set("inject", true).unwrap();
     submit_playback_keys(&mut session, epoch, &[(13, false)]);
     assert_eq!(step(&mut session, 5, 502), ScriptIoProgress::Event);
+    globals.set("inject", false).unwrap();
     assert_eq!(step(&mut session, 6, 503), ScriptIoProgress::Event);
     assert_eq!(count("marks"), 1);
-    globals.set("inject", false).unwrap();
     globals.set("reject", true).unwrap();
     submit_playback_keys(&mut session, epoch, &[(13, true)]);
     assert_eq!(step(&mut session, 7, 504), ScriptIoProgress::Event);
@@ -4546,6 +4546,101 @@ end
             .chunks_exact(4)
             .all(|pixel| pixel == [255, 0, 0, 255])
     );
+}
+
+#[test]
+fn emote_layer_supports_zero_dimension_prewarm_and_extended_lua_methods() {
+    let mut session = session(1, TransportLimits::default(), 4096);
+    let mut host = MemoryHost::default();
+    host.asset("models/red.psb", include_bytes!("fixtures/emote-red.psb"));
+    host.asset(
+        "boot.iet",
+        br#"*top
+[calllua function=check_emote]
+[stop]
+[lua]
+function check_emote(e)
+    e:setMagicPath{'model', 'models'}
+    -- Zero-sized layers are used by scripts to prewarm PSB models before deleting them.
+    local prewarm = e:createEmoteLayer{id='cache', files={':model/red.psb'}, width=0, height=0}
+    prewarm:progress(0)
+
+    local layer = e:createEmoteLayer{
+        id='actor',
+        files={':model/red.psb'},
+        width=4,
+        height=4,
+        progress=false,
+    }
+    local vars = {}
+    local count = layer:countVariables()
+    -- Scripts iterate 0..countVariables() inclusively; out-of-range labels must be "" not nil.
+    for i = 0, count do
+        local label = layer:getVariableLabelAt(i)
+        assert(type(label) == 'string')
+        vars[label] = layer:getVariable(label)
+    end
+    assert(layer:getVariableLabelAt(count) == '')
+    assert(layer:getVariable('') == 0)
+
+    layer:setVariable('face_cheek', 2, 0, 0)
+    assert(layer:getVariable('face_cheek') == 2)
+    layer:setVariableDiff('cheek', 'face_cheek', 1.5, 0, 0)
+    -- getVariable reports the base variable value without diff overlays.
+    assert(layer:getVariable('face_cheek') == 2)
+    assert(layer:isTimelinePlaying('missing') == false)
+
+    layer:setColor(0x808080ff, 0, 0)
+    layer:setGrayscale(0.9, 0, 0)
+    layer:setMeshDivisionRatio(1.0)
+    layer:setHairScale(1.0)
+    layer:setBustScale(1.0)
+    layer:progress(1)
+    layer:progress(0)
+    ok_emote = true
+end
+[/lua]
+"#,
+    );
+    session
+        .open_queued_project(
+            b"[WINDOWS]\nWIDTH=4\nHEIGHT=4\nBOOT=boot.iet\n",
+            "windows",
+            None,
+        )
+        .unwrap();
+    let frame = HostFrame {
+        id: 1,
+        monotonic_ns: 0,
+        utc_unix_ms: 0,
+        utc_offset_minutes: 0,
+    };
+    for _ in 0..16384 {
+        let progress = session.step_queued_frame(frame).unwrap();
+        session.publish_frame(progress).unwrap();
+        match progress {
+            ScriptIoProgress::Event => break,
+            ScriptIoProgress::Waiting => {}
+            progress => panic!("unexpected emote progress: {progress:?}"),
+        }
+        for request in requests(&mut session) {
+            session.submit_replies(&[host.complete(&request)]).unwrap();
+        }
+    }
+    assert!(
+        session
+            .interpreter()
+            .lua()
+            .globals()
+            .get::<bool>("ok_emote")
+            .unwrap()
+    );
+    let snapshot = session.frames.latest_snapshot().unwrap();
+    // Only the 4x4 layer emits a sprite; the 0x0 prewarm layer produces no draw commands.
+    assert_eq!(snapshot.sprites.len(), 1);
+    assert_eq!(snapshot.sprites[0].layer_id, "actor");
+    assert!(snapshot.sprites[0].grayscale);
+    assert!((snapshot.sprites[0].color_multiply[0] - (0x80 as f32 / 255.0)).abs() < 1e-4);
 }
 
 #[test]
@@ -7480,4 +7575,444 @@ __engine:setEventHandler{
             reason: asb_interpreter::WaitReason::Stop { reason: None }
         })
     ));
+}
+
+#[test]
+fn timed_wait_input_one_fires_click_wait_hooks_and_accepts_override_decide() {
+    let (mut session, epoch, mut host) = playback_project(
+        br#"*top
+[keyconfig role=0 keys=124]
+[setonpush key=1 handler=calllua function=on_push]
+[wait time=999999 input=1]
+[calllua function=done]
+[stop]
+[lua]
+function on_wait_in(e)
+    local r = e:getScriptWaitReason()
+    if r and r.time then wait_flag = true end
+end
+function on_wait_out(e)
+    local r = e:getScriptWaitReason()
+    if r and r.time then wait_flag = nil end
+end
+function on_push()
+    pushed = (pushed or 0) + 1
+end
+function on_frame(e)
+    if exclick then
+        e:overrideKey{status=0}
+        e:overrideKey{key=exclick, status=32}
+        exclick = nil
+    end
+end
+function done()
+    finished = true
+end
+__engine:setEventHandler{
+    onClickWaitIn = "on_wait_in",
+    onClickWaitOut = "on_wait_out",
+    onEnterFrame = "on_frame",
+}
+__engine:setEventFilter(function(e, name, p)
+    if name == "setonpush" and wait_flag then
+        exclick = 124
+        return 1
+    end
+    return 0
+end)
+[/lua]
+"#,
+    );
+    drive_playback_boot(&mut session, &mut host);
+    let globals = session.interpreter().lua().globals();
+    assert_eq!(globals.get::<Option<bool>>("wait_flag").unwrap(), Some(true));
+    assert_eq!(globals.get::<Option<bool>>("finished").unwrap(), None);
+
+    // Physical click is claimed by eventFilter while wait_flag is active, which
+    // schedules virtual key 124 (status=32) on the next onEnterFrame to exit wait.
+    submit_playback_keys(&mut session, epoch, &[(1, true)]);
+    assert_eq!(
+        session.step_queued_frame(playback_frame(2, 16)).unwrap(),
+        ScriptIoProgress::Event
+    );
+    submit_playback_keys(&mut session, epoch, &[(1, false)]);
+    assert_eq!(
+        session.step_queued_frame(playback_frame(3, 32)).unwrap(),
+        ScriptIoProgress::Event
+    );
+    assert_eq!(globals.get::<Option<bool>>("finished").unwrap(), Some(true));
+    assert_eq!(globals.get::<Option<bool>>("wait_flag").unwrap(), None);
+}
+
+#[test]
+fn enter_frame_queued_tags_interrupt_stop_wait_and_run_continuation() {
+    let (mut session, _, mut host) = playback_project(
+        br#"*top
+[calllua function=arm_timer]
+[stop]
+[lua]
+function arm_timer(e)
+    deadline = e:now() + 50
+end
+function on_frame(e)
+    if deadline and e:now() >= deadline then
+        deadline = nil
+        e:enqueueTag{"calllua", ["function"]="after_timer"}
+    end
+end
+function after_timer()
+    fired = (fired or 0) + 1
+end
+__engine:setEventHandler{onEnterFrame = "on_frame"}
+[/lua]
+"#,
+    );
+    drive_playback_boot(&mut session, &mut host);
+    let globals = session.interpreter().lua().globals();
+    assert_eq!(globals.get::<Option<u32>>("fired").unwrap(), None);
+
+    assert_eq!(
+        session.step_queued_frame(playback_frame(2, 30)).unwrap(),
+        ScriptIoProgress::Event
+    );
+    assert_eq!(globals.get::<Option<u32>>("fired").unwrap(), None);
+
+    assert_eq!(
+        session.step_queued_frame(playback_frame(3, 60)).unwrap(),
+        ScriptIoProgress::Event
+    );
+    assert_eq!(globals.get::<Option<u32>>("fired").unwrap(), Some(1));
+}
+
+#[test]
+fn message_layer_switch_without_layered_preserves_layered_and_appended_text_reveals() {
+    let (mut session, epoch, mut host) = playback_project(
+        br#"*top
+[chgmsg id=1.mw.adv layered=1]
+[scetween mode=init type=in]
+[scetween mode=add type=in param=alpha ease=none time=0 delay=20 diff=-255]
+[print data="Name"]
+[flip]
+[/chgmsg]
+[chgmsg id=1.mw.adv]
+[print data="Body"]
+[wait scenario=1 input=1]
+[calllua function=after_wait]
+[stop]
+[lua]
+function after_wait()
+    reached = true
+end
+[/lua]
+"#,
+    );
+    drive_playback_boot(&mut session, &mut host);
+
+    // Frame 1 pauses at [flip]; frame 2 runs the second [chgmsg]/[print] and
+    // enters [wait scenario=1 input=1]; frame 3 delivers click input to finish it.
+    assert_eq!(
+        session.step_queued_frame(playback_frame(2, 16)).unwrap(),
+        ScriptIoProgress::Event
+    );
+
+    // Subsequent chgmsg without layered= must preserve layered=1 on 1.mw.adv
+    // rather than detaching it onto __msg_overlay:1.mw.adv.
+    let snapshot = session.scene.as_ref().unwrap().save_snapshot();
+    assert!(snapshot.get("1.mw.adv").is_some());
+    assert!(
+        snapshot.get("__msg_overlay:1.mw.adv").is_none(),
+        "omitted layered attribute must not detach a layered message node"
+    );
+
+    // Advance enough time to reveal both the initial "Name" and appended "Body"
+    // and deliver click input to satisfy [wait scenario=1 input=1].
+    submit_playback_keys(&mut session, epoch, &[(1, true)]);
+    assert_eq!(
+        session.step_queued_frame(playback_frame(3, 500)).unwrap(),
+        ScriptIoProgress::Event
+    );
+    assert_eq!(
+        session
+            .interpreter()
+            .lua()
+            .globals()
+            .get::<Option<bool>>("reached")
+            .unwrap(),
+        Some(true)
+    );
+}
+
+#[test]
+fn dialog_textfield_falls_back_to_message_when_target_variable_is_unset() {
+    use crate::host::runtime;
+
+    let mut host = MemoryHost::default();
+    host.asset(
+        "boot.iet",
+        br#"*top
+[dialog title=Name message=DefaultName textfield=myname textfieldsize=7]
+[caption data="$myname"]
+[stop]
+"#,
+    );
+    let handle = runtime::create(0, TransportLimits::default(), 4096).unwrap();
+    runtime::open_project(
+        handle,
+        b"[WINDOWS]\nWIDTH=320\nHEIGHT=200\nBOOT=boot.iet\n",
+        "windows",
+        None,
+    )
+    .unwrap();
+    let frame = playback_frame(1, 0);
+    let poll = || {
+        let mut bytes = vec![0; 4096];
+        let polled = runtime::poll_events(handle, &mut bytes).unwrap();
+        bytes.truncate(polled.written_bytes);
+        bytes
+    };
+    let _ = poll();
+    let dialog_req = loop {
+        let progress = runtime::step(handle, frame).unwrap();
+        let bytes = poll();
+        let reqs = decode_requests(&bytes);
+        if let Some(pos) = reqs.iter().position(|r| r.identity.service == UI_DIALOG) {
+            break reqs.into_iter().nth(pos).unwrap();
+        }
+        assert!(matches!(
+            progress,
+            ScriptIoProgress::Waiting | ScriptIoProgress::WouldBlock
+        ));
+        for req in reqs {
+            runtime::submit_replies(handle, &[host.complete(&req)]).unwrap();
+        }
+    };
+    assert_eq!(dialog_req.metadata["initial_text"], "DefaultName");
+    assert_eq!(dialog_req.metadata["message"], "DefaultName");
+    assert_eq!(dialog_req.metadata["max_characters"], "7");
+    runtime::submit_replies(
+        handle,
+        &[HostReply {
+            identity: dialog_req.identity,
+            body: MessageBody::new(
+                json!({"status":"ok","accepted":true,"text":"DefaultName"}).to_string(),
+                vec![],
+            )
+            .unwrap(),
+        }],
+    )
+    .unwrap();
+    assert_eq!(
+        runtime::step(handle, frame).unwrap(),
+        ScriptIoProgress::Event
+    );
+    let bytes = poll();
+    let meta: Value = serde_json::from_slice(&bytes[64..]).unwrap();
+    assert_eq!(meta["text"], "Default");
+    runtime::destroy(handle).unwrap();
+}
+
+#[test]
+fn engine_reset_resets_compositor_clock_so_post_reset_saves_advance_text_reveal() {
+    let (mut session, epoch, mut host) = playback_project(
+        br#"*top
+[jump cond="$g.restarted==1" label=after_reset]
+[wait time=500 input=0]
+[var name=g.restarted data=1]
+[reset]
+*after_reset
+[chgmsg id=adv layered=1]
+[scetween mode=init type=in]
+[scetween mode=add type=in param=alpha ease=none time=0 delay=20 diff=-255]
+[print data="HelloWorld"]
+[save file=slot1.dat]
+[stop]
+"#,
+    );
+    session.set_default_font(epoch, &test_font()).unwrap();
+    let mut frame_id = 1u64;
+    let mut now_ms = 0u64;
+    let step_to_event = |session: &mut ScriptIoSession,
+                         host: &mut MemoryHost,
+                         fid: &mut u64,
+                         ms: &mut u64,
+                         dt: u64| {
+        *fid += 1;
+        *ms += dt;
+        let frame = playback_frame(*fid, *ms);
+        for _ in 0..8192 {
+            let progress = session.step_queued_frame(frame).unwrap();
+            let mut buf = vec![0; 65536];
+            let polled = session.poll_events(&mut buf);
+            buf.truncate(polled.written_bytes);
+            for req in decode_requests(&buf) {
+                session.submit_replies(&[host.complete(&req)]).unwrap();
+            }
+            if matches!(
+                progress,
+                ScriptIoProgress::Event | ScriptIoProgress::Completed
+            ) {
+                break;
+            }
+        }
+    };
+    // Run past the 500ms wait -> [reset] -> *after_reset -> [save file=slot1.dat] -> [stop]
+    for _ in 0..25 {
+        step_to_event(&mut session, &mut host, &mut frame_id, &mut now_ms, 50);
+    }
+    let (_, saved_bytes) = host
+        .files
+        .get(&("save".into(), "slot1.dat".into()))
+        .expect("slot1.dat must be saved");
+    let saved_json: Value = serde_json::from_slice(saved_bytes).unwrap();
+    let saved_clock = saved_json["scene"]["host_clock_ms"].as_u64().unwrap();
+    assert!(
+        saved_clock < 10_000,
+        "post-reset saved host_clock_ms must be sane, got {saved_clock}"
+    );
+    assert!(
+        session.scene.as_ref().unwrap().text_revealed(),
+        "scetween typewriter must advance and complete after [reset]"
+    );
+}
+
+#[test]
+fn restore_text_preserves_layer_box_geometry_empty_configured_layers_and_glyph_config() {
+    let (mut session, epoch, mut host) = playback_project(
+        br#"*top
+[chgmsg id=1.80.mw.name layered=1]
+[font left=110 top=527 width=300 height=32 size=26]
+[chgmsg id=1.80.mw.adv layered=1]
+[font left=228 top=590 width=730 height=120 size=34]
+[glyph layer=1.80.mw.glyph homing=0]
+[print data="Line one"]
+[rp]
+[print data="Line two"]
+[wt0]
+"#,
+    );
+    session.set_default_font(epoch, &test_font()).unwrap();
+    drive_playback_boot(&mut session, &mut host);
+
+    let snapshot = session
+        .scene
+        .as_ref()
+        .unwrap()
+        .capture_text()
+        .expect("configured layers and glyph must be captured");
+    assert_eq!(
+        snapshot.glyph_config.get("layer").map(String::as_str),
+        Some("1.80.mw.glyph")
+    );
+    assert!(
+        snapshot.layers.iter().any(|l| l.id == "1.80.mw.name"),
+        "configured-but-empty name layer must be preserved in MessageTextSnapshot"
+    );
+
+    // Restore into a brand-new session (simulating reload-save + Continue from Title).
+    let (mut fresh, fresh_epoch, mut fresh_host) = playback_project(b"*top\n[stop]\n");
+    fresh.set_default_font(fresh_epoch, &test_font()).unwrap();
+    drive_playback_boot(&mut fresh, &mut fresh_host);
+    fresh.scene.as_ref().unwrap().restore_text(Some(snapshot));
+
+    let fresh_scene = fresh.scene.as_ref().unwrap();
+    assert_eq!(
+        fresh_scene.layer_box("1.80.mw.adv"),
+        Some((228.0, 590.0, 730.0, 120.0))
+    );
+    assert_eq!(
+        fresh_scene.layer_box("1.80.mw.name"),
+        Some((110.0, 527.0, 300.0, 32.0))
+    );
+    assert_eq!(fresh_scene.glyph_layer().as_deref(), Some("1.80.mw.glyph"));
+}
+
+#[test]
+fn click_wait_icon_stays_hidden_until_text_reveal_completes_at_click_wait() {
+    let (mut session, epoch, mut host) = playback_project(
+        br#"*top
+[lyc id=1.90 width=16 height=16 color=ffffffff left=980 top=650]
+[chgmsg id=adv layered=1]
+[font left=100 top=500 width=600 height=120 size=32]
+[glyph layer=1.90 homing=0]
+[scetween mode=init type=in]
+[scetween mode=add type=in param=alpha ease=none time=0 delay=40 diff=-255]
+[print data="AAAAAAAAAA"]
+[/chgmsg]
+[wt0]
+[chgmsg id=adv]
+[rp]
+[stop]
+"#,
+    );
+    session.set_default_font(epoch, &test_font()).unwrap();
+    session.frames_enabled = true;
+    drive_playback_boot(&mut session, &mut host);
+
+    let glyph_visible = |session: &ScriptIoSession| {
+        session
+            .scene
+            .as_ref()
+            .unwrap()
+            .scene_layer_visible("1.90")
+    };
+
+    let mut frame_id = 1u64;
+    let mut now_ms = 0u64;
+    let step_frame = |session: &mut ScriptIoSession,
+                      host: &mut MemoryHost,
+                      fid: &mut u64,
+                      ms: &mut u64,
+                      dt: u64| {
+        *fid += 1;
+        *ms += dt;
+        let frame = playback_frame(*fid, *ms);
+        for _ in 0..256 {
+            let progress = session.step_queued_frame(frame).unwrap();
+            let mut buf = vec![0; 65536];
+            let polled = session.poll_events(&mut buf);
+            buf.truncate(polled.written_bytes);
+            for req in decode_requests(&buf) {
+                session.submit_replies(&[host.complete(&req)]).unwrap();
+            }
+            if matches!(
+                progress,
+                ScriptIoProgress::Event | ScriptIoProgress::Completed
+            ) {
+                session.publish_frame(progress).unwrap();
+                break;
+            }
+        }
+    };
+
+    // At t=20ms while scetween is mid-reveal, click-wait icon must stay hidden.
+    step_frame(&mut session, &mut host, &mut frame_id, &mut now_ms, 20);
+    assert!(
+        !session.scene.as_ref().unwrap().text_revealed(),
+        "scetween should still be mid-reveal at 20ms"
+    );
+    assert_eq!(
+        glyph_visible(&session),
+        Some(false),
+        "click-wait icon must stay hidden while text is still revealing"
+    );
+
+    // Advance past full reveal (10 chars * 40ms = 400ms).
+    for _ in 0..12 {
+        step_frame(&mut session, &mut host, &mut frame_id, &mut now_ms, 50);
+    }
+    assert!(session.scene.as_ref().unwrap().text_revealed());
+    assert_eq!(
+        glyph_visible(&session),
+        Some(true),
+        "click-wait icon must become visible once text reveal completes at click wait"
+    );
+
+    // Click to advance past [wt0] -> [rp] -> [stop]: icon must hide immediately.
+    submit_playback_keys(&mut session, epoch, &[(13, true)]);
+    step_frame(&mut session, &mut host, &mut frame_id, &mut now_ms, 20);
+    assert_eq!(
+        glyph_visible(&session),
+        Some(false),
+        "click-wait icon must hide after leaving click wait"
+    );
 }

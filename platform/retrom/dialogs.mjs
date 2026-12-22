@@ -23,13 +23,18 @@ export function showArtemisDialog(canvas, meta) {
       box.appendChild(title);
     }
 
-    const msg = doc.createElement("div");
-    msg.textContent = String(meta.message ?? "");
-    msg.style.cssText = "white-space:pre-wrap;margin-bottom:14px;color:#d4d4d8;";
-    box.appendChild(msg);
+    const hasInput = meta.initial_text !== null && meta.initial_text !== undefined;
+    const messageText = String(meta.message ?? "");
+    const showMessage = messageText.length > 0 && (!hasInput || messageText !== String(meta.initial_text));
+    if (showMessage) {
+      const msg = doc.createElement("div");
+      msg.textContent = messageText;
+      msg.style.cssText = "white-space:pre-wrap;margin-bottom:14px;color:#d4d4d8;";
+      box.appendChild(msg);
+    }
 
     let input = null;
-    if (meta.initial_text !== null && meta.initial_text !== undefined) {
+    if (hasInput) {
       input = doc.createElement("input");
       input.type = "text";
       input.value = String(meta.initial_text);
@@ -51,6 +56,15 @@ export function showArtemisDialog(canvas, meta) {
       if (input && accepted) reply.text = input.value;
       resolve(reply);
     };
+
+    if (input) {
+      input.addEventListener("keydown", (event) => {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          finish(true);
+        }
+      });
+    }
 
     if (meta.allow_cancel) {
       const cancelBtn = doc.createElement("button");

@@ -57,6 +57,13 @@ pub enum EmoteCommand {
         frames: f32,
         easing: u32,
     },
+    SetVariableDiff {
+        module: String,
+        label: String,
+        value: f32,
+        frames: f32,
+        easing: u32,
+    },
     PlayTimeline {
         label: String,
         flags: u32,
@@ -74,18 +81,63 @@ pub enum EmoteCommand {
     StopTimeline {
         label: String,
     },
+    SetColor {
+        rgba: u32,
+        frames: f32,
+        easing: u32,
+    },
+    SetGrayscale {
+        rate: f32,
+        frames: f32,
+        easing: u32,
+    },
+    SetMeshDivisionRatio(f32),
+    SetHairScale(f32),
+    SetBustScale(f32),
     Pass,
     Step,
     Skip,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct EmotePlayer {
     transform: EmoteTransform,
     variables: BTreeMap<String, VariableState>,
+    variable_diffs: BTreeMap<(String, String), VariableState>,
     timelines: BTreeMap<String, TimelineState>,
     difference_tracks: BTreeMap<String, BTreeMap<String, DifferenceTrackState>>,
+    color: [f32; 4],
+    target_color: [f32; 4],
+    color_remaining_frames: f32,
+    grayscale: f32,
+    target_grayscale: f32,
+    grayscale_remaining_frames: f32,
+    mesh_division_ratio: f32,
+    hair_scale: f32,
+    bust_scale: f32,
     commands: VecDeque<EmoteCommand>,
+}
+
+impl Default for EmotePlayer {
+    fn default() -> Self {
+        Self {
+            transform: EmoteTransform::default(),
+            variables: BTreeMap::new(),
+            variable_diffs: BTreeMap::new(),
+            timelines: BTreeMap::new(),
+            difference_tracks: BTreeMap::new(),
+            color: [1.0; 4],
+            target_color: [1.0; 4],
+            color_remaining_frames: 0.0,
+            grayscale: 0.0,
+            target_grayscale: 0.0,
+            grayscale_remaining_frames: 0.0,
+            mesh_division_ratio: 1.0,
+            hair_scale: 1.0,
+            bust_scale: 1.0,
+            commands: VecDeque::new(),
+        }
+    }
 }
 
 impl EmotePlayer {
@@ -95,6 +147,30 @@ impl EmotePlayer {
 
     pub fn variables(&self) -> &BTreeMap<String, VariableState> {
         &self.variables
+    }
+
+    pub fn variable_diffs(&self) -> &BTreeMap<(String, String), VariableState> {
+        &self.variable_diffs
+    }
+
+    pub fn color(&self) -> [f32; 4] {
+        self.color
+    }
+
+    pub fn grayscale(&self) -> f32 {
+        self.grayscale
+    }
+
+    pub fn mesh_division_ratio(&self) -> f32 {
+        self.mesh_division_ratio
+    }
+
+    pub fn hair_scale(&self) -> f32 {
+        self.hair_scale
+    }
+
+    pub fn bust_scale(&self) -> f32 {
+        self.bust_scale
     }
 
     pub fn clear_variable(&mut self, label: &str) {
@@ -140,6 +216,110 @@ impl EmotePlayer {
             frames,
             easing,
         });
+    }
+
+    pub fn set_variable_diff(
+        &mut self,
+        module: impl Into<String>,
+        label: impl Into<String>,
+        value: f32,
+        frames: f32,
+        easing: u32,
+    ) {
+        let module = module.into();
+        let label = label.into();
+        let key = (module.clone(), label.clone());
+        let current = self
+            .variable_diffs
+            .get(&key)
+            .map(|state| state.value)
+            .unwrap_or(0.0);
+        let frames = frames.max(0.0);
+        self.variable_diffs.insert(
+            key,
+            VariableState {
+                value: if frames == 0.0 { value } else { current },
+                target: value,
+                remaining_frames: frames,
+                easing,
+            },
+        );
+        self.commands.push_back(EmoteCommand::SetVariableDiff {
+            module,
+            label,
+            value,
+            frames,
+            easing,
+        });
+    }
+
+    pub fn set_color(&mut self, rgba: u32, frames: f32, easing: u32) {
+        let target = unpack_rgba(rgba);
+        let frames = frames.max(0.0);
+        self.target_color = target;
+        self.color_remaining_frames = frames;
+        if frames == 0.0 {
+            self.color = target;
+        }
+        self.commands.push_back(EmoteCommand::SetColor {
+            rgba,
+            frames,
+            easing,
+        });
+    }
+
+    pub fn set_grayscale(&mut self, rate: f32, frames: f32, easing: u32) {
+        let target = rate.clamp(0.0, 1.0);
+        let frames = frames.max(0.0);
+        self.target_grayscale = target;
+        self.grayscale_remaining_frames = frames;
+        if frames == 0.0 {
+            self.grayscale = target;
+        }
+        self.commands.push_back(EmoteCommand::SetGrayscale {
+            rate: target,
+            frames,
+            easing,
+        });
+    }
+
+    pub fn set_mesh_division_ratio(&mut self, ratio: f32) {
+        if ratio.is_finite() && ratio > 0.0 {
+            self.mesh_division_ratio = ratio;
+        }
+        self.commands
+            .push_back(EmoteCommand::SetMeshDivisionRatio(ratio));
+    }
+
+    pub fn set_hair_scale(&mut self, scale: f32) {
+        if scale.is_finite() {
+            self.hair_scale = scale;
+        }
+        self.commands.push_back(EmoteCommand::SetHairScale(scale));
+    }
+
+    pub fn set_bust_scale(&mut self, scale: f32) {
+        if scale.is_finite() {
+            self.bust_scale = scale;
+        }
+        self.commands.push_back(EmoteCommand::SetBustScale(scale));
+    }
+
+    pub fn is_timeline_playing(&self, model: &EmoteModel, label: &str) -> bool {
+        let is_active = |state: &TimelineState| {
+            let Some(timeline) = model.timelines().get(&state.label) else {
+                return true;
+            };
+            if timeline.loop_end > timeline.loop_begin || state.remaining_frames > 0.0 {
+                return true;
+            }
+            timeline.last_time < 0.0 || state.position < timeline.last_time
+        };
+        if label.is_empty() {
+            self.timelines.values().any(is_active)
+        } else {
+            self.timelines.get(label).is_some_and(is_active)
+        }
     }
 
     pub fn play_timeline(&mut self, label: impl Into<String>, flags: u32) {
@@ -251,6 +431,37 @@ impl EmotePlayer {
                 frames,
             );
             changed |= state.value != before;
+        }
+        for state in self.variable_diffs.values_mut() {
+            let before = state.value;
+            advance_scalar(
+                &mut state.value,
+                state.target,
+                &mut state.remaining_frames,
+                frames,
+            );
+            changed |= state.value != before;
+        }
+        if self.color_remaining_frames > 0.0 {
+            let mut rem = self.color_remaining_frames;
+            for i in 0..4 {
+                let before = self.color[i];
+                let mut channel_rem = self.color_remaining_frames;
+                advance_scalar(&mut self.color[i], self.target_color[i], &mut channel_rem, frames);
+                rem = channel_rem;
+                changed |= self.color[i] != before;
+            }
+            self.color_remaining_frames = rem;
+        }
+        if self.grayscale_remaining_frames > 0.0 {
+            let before = self.grayscale;
+            advance_scalar(
+                &mut self.grayscale,
+                self.target_grayscale,
+                &mut self.grayscale_remaining_frames,
+                frames,
+            );
+            changed |= self.grayscale != before;
         }
         let mut difference_updates = Vec::new();
         for state in self.timelines.values_mut() {
@@ -500,6 +711,15 @@ impl EmotePlayer {
     }
 }
 
+fn unpack_rgba(rgba: u32) -> [f32; 4] {
+    [
+        ((rgba >> 24) & 0xff) as f32 / 255.0,
+        ((rgba >> 16) & 0xff) as f32 / 255.0,
+        ((rgba >> 8) & 0xff) as f32 / 255.0,
+        (rgba & 0xff) as f32 / 255.0,
+    ]
+}
+
 fn issue_difference_frame(
     source: &crate::EmoteTimelineTrack,
     index: usize,
@@ -705,5 +925,34 @@ mod tests {
             unique.len() > 100,
             "looped difference timeline froze after the wrap: {wrapped_samples:?}"
         );
+    }
+
+    #[test]
+    fn variable_diffs_and_visual_filters_interpolate_and_clamp() {
+        let mut player = EmotePlayer::default();
+        player.set_variable("face_cheek", 1.0, 0.0, 0);
+        player.set_variable_diff("cheek", "face_cheek", 2.0, 4.0, 0);
+        assert_eq!(player.variable_diffs()[&("cheek".into(), "face_cheek".into())].value, 0.0);
+        assert!(player.advance(2.0));
+        let mid = player.variable_diffs()[&("cheek".into(), "face_cheek".into())].value;
+        assert!((mid - 1.0).abs() < 1e-5, "expected midpoint 1.0, got {mid}");
+        assert!(player.advance(2.0));
+        assert_eq!(player.variable_diffs()[&("cheek".into(), "face_cheek".into())].value, 2.0);
+
+        player.set_color(0x804020ff, 0.0, 0);
+        assert!((player.color()[0] - (0x80 as f32 / 255.0)).abs() < 1e-5);
+        assert!((player.color()[3] - 1.0).abs() < 1e-5);
+
+        player.set_grayscale(0.9, 2.0, 0);
+        assert_eq!(player.grayscale(), 0.0);
+        assert!(player.advance(2.0));
+        assert!((player.grayscale() - 0.9).abs() < 1e-5);
+
+        player.set_mesh_division_ratio(0.5);
+        player.set_hair_scale(1.25);
+        player.set_bust_scale(0.75);
+        assert_eq!(player.mesh_division_ratio(), 0.5);
+        assert_eq!(player.hair_scale(), 1.25);
+        assert_eq!(player.bust_scale(), 0.75);
     }
 }

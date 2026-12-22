@@ -665,6 +665,17 @@ impl EngineCallbacks for FfiCallbacks {
         width: u32,
         height: u32,
     ) -> asb_interpreter::Result<bool> {
+        self.create_emote_layer_with_progress(id, files, width, height, true)
+    }
+
+    fn create_emote_layer_with_progress(
+        &self,
+        id: &str,
+        files: &[String],
+        width: u32,
+        height: u32,
+        progress: bool,
+    ) -> asb_interpreter::Result<bool> {
         let mut loaded = Vec::with_capacity(files.len());
         for file in files {
             let resolved = magic_path::resolve_path(&self.magic_paths, file);
@@ -679,7 +690,7 @@ impl EngineCallbacks for FfiCallbacks {
         self.emote
             .lock()
             .unwrap()
-            .create_layer(id, loaded, width, height, self.resources.clone())
+            .create_layer(id, loaded, width, height, progress, self.resources.clone())
             .map_err(|message| asb_interpreter::Error::RuntimeError { line: 0, message })
     }
 
@@ -698,6 +709,38 @@ impl EngineCallbacks for FfiCallbacks {
             .unwrap()
             .command(id, next, command)
             .map_err(|message| asb_interpreter::Error::RuntimeError { line: 0, message })
+    }
+
+    fn emote_variable_count(&self, id: &str, next: bool) -> usize {
+        self.emote
+            .lock()
+            .unwrap()
+            .query(id, next, crate::artemis_emote::ArtemisEmoteLayer::variable_count)
+            .unwrap_or(0)
+    }
+
+    fn emote_variable_label_at(&self, id: &str, next: bool, index: usize) -> String {
+        self.emote
+            .lock()
+            .unwrap()
+            .query(id, next, |m| m.variable_label_at(index))
+            .unwrap_or_default()
+    }
+
+    fn emote_variable(&self, id: &str, next: bool, label: &str) -> f32 {
+        self.emote
+            .lock()
+            .unwrap()
+            .query(id, next, |m| m.get_variable(label))
+            .unwrap_or(0.0)
+    }
+
+    fn is_emote_timeline_playing(&self, id: &str, next: bool, label: &str) -> bool {
+        self.emote
+            .lock()
+            .unwrap()
+            .query(id, next, |m| m.is_timeline_playing(label))
+            .unwrap_or(false)
     }
 }
 

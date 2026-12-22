@@ -2034,10 +2034,21 @@ impl Interpreter {
 
     fn pop_call_frame(&mut self) -> Option<CallFrame> {
         let frame = self.call_stack.pop();
+        let depth = self.call_stack.len();
+        // Discard any parked wait checkpoints owned by frames that have now
+        // returned. Otherwise a subsequent call to the same script/label at
+        // the same caller position (e.g. ResetStack() followed by a fresh
+        // estag call) would match the stale wait and re-park forever.
+        let prev_len = self.queued_wait_checkpoints.len();
+        self.queued_wait_checkpoints
+            .retain(|checkpoint| checkpoint.stack.len() <= depth);
+        if self.queued_wait_checkpoints.len() != prev_len {
+            self.active_queued_wait = None;
+        }
         self.variables
             .lock()
             .unwrap()
-            .retain_macro_scopes(self.call_stack.len());
+            .retain_macro_scopes(depth);
         self.restore_completed_queued_barriers();
         frame
     }
@@ -2215,7 +2226,7 @@ impl Interpreter {
                 info.insert("time".to_string(), deadline.to_string());
             }
             // scenario=1 等待文本出现缓动；2 等待消失缓动。
-            WR::ScenarioTween { mode } => match mode {
+            WR::ScenarioTween { mode, .. } => match mode {
                 1 => {
                     info.insert("textTween".to_string(), "1".to_string());
                 }
@@ -2634,10 +2645,14 @@ impl Interpreter {
                     .unwrap_or(0)
             };
             let scenario = parse_int("scenario") as i32;
+            let input = parse_int("input") as i32;
             let video = resolved_instruction.get("video").unwrap_or("").to_string();
             let se = resolved_instruction.get("se").unwrap_or("").to_string();
             let reason = if scenario != 0 {
-                crate::event::WaitReason::ScenarioTween { mode: scenario }
+                crate::event::WaitReason::ScenarioTween {
+                    mode: scenario,
+                    input,
+                }
             } else if !video.is_empty() {
                 crate::event::WaitReason::VideoLayer { id: video }
             } else if !se.is_empty() {
@@ -2649,7 +2664,6 @@ impl Interpreter {
                 // scenario=0 且 se/video 为空串：回退为普通计时等待
                 // （与 WaitHandler 行为一致）。
                 let milliseconds = parse_int("time").max(0) as u64;
-                let input = parse_int("input") as i32;
                 crate::event::WaitReason::Timed {
                     milliseconds,
                     input,
@@ -3596,12 +3610,27 @@ impl Interpreter {
 
     /// Take all currently queued tags (both immediate and deferred) and reset
     /// the immediate tag prefix counter.
+    pub fn queued_tag_count(&self) -> usize {
+        self.engine_ctx.lock().unwrap().tag_queue.len()
+    }
+
     pub fn take_queued_tags(
         &mut self,
     ) -> Vec<(String, std::collections::HashMap<String, String>)> {
         let mut ctx = self.engine_ctx.lock().unwrap();
         ctx.immediate_tag_count = 0;
         std::mem::take(&mut ctx.tag_queue)
+    }
+
+    pub fn take_queued_tags_from(
+        &mut self,
+        start: usize,
+    ) -> Vec<(String, std::collections::HashMap<String, String>)> {
+        let mut ctx = self.engine_ctx.lock().unwrap();
+        let split = start.min(ctx.tag_queue.len());
+        let taken = ctx.tag_queue.split_off(split);
+        ctx.immediate_tag_count = ctx.immediate_tag_count.min(ctx.tag_queue.len());
+        taken
     }
 
     /// Park the current wait before appending Host-dispatched tags. Returning
@@ -4061,6 +4090,74 @@ mod tests {
         assert!(it.get_variable("after_wait").is_none());
         assert!(it.call_stack().is_empty());
         assert_eq!(it.current_host_wait_start(), Some((4, 10)));
+    }
+
+    #[test]
+    fn returning_from_parked_stop_frame_prunes_stale_wait_checkpoint() {
+        // Reproduces Gals Fiction's user_gamestart() -> estag("stop") ->
+        // user_gameclick() calling ResetStack() ([return]) followed by
+        // uitrans() ([call label=estag02]): the new call to estag02 returns
+        // to the same caller PC and must NOT re-enter the popped frame's stop.
+        let mut it = Interpreter::try_new_hosted(InterpreterConfig::default()).unwrap();
+        it.load_script(
+            "script",
+            "*main\n[calllua function=start_manual]\n[var name=continued data=1]\n[stop]\n*estag02\n[calllua function=estag_step]\n[calllua function=estag_step]\n[return]\n",
+        )
+        .unwrap();
+        it.lua()
+            .load(
+                r#"
+                phase = 0
+                step_count = 0
+                function start_manual()
+                    phase = 1
+                    step_count = 0
+                    __engine:tag{'call', file='script', label='estag02'}
+                end
+                function estag_step()
+                    step_count = step_count + 1
+                    if phase == 1 and step_count == 2 then
+                        __engine:tag{'stop'}
+                    end
+                end
+                function manual_click()
+                    -- ResetStack() pops estag02 back to *main, then uitrans calls estag02 again.
+                    __engine:tag{'return'}
+                    phase = 2
+                    step_count = 0
+                    __engine:tag{'call', file='script', label='estag02'}
+                end
+                "#,
+            )
+            .exec()
+            .unwrap();
+        it.set_callback(|event| match event {
+            Event::Wait { .. } => CallbackResult::Pause,
+            _ => CallbackResult::Continue,
+        });
+        it.start("script", "main").unwrap();
+        let ExecutionResult::Wait(stop) = it.step().unwrap() else {
+            panic!("expected estag02 stop");
+        };
+        assert_eq!(it.call_stack().len(), 1);
+        it.park_wait_for_host_dispatch(&stop, Some((1, 100)), true)
+            .unwrap();
+        it.append_queued_tags(vec![(
+            "calllua".into(),
+            HashMap::from([("function".into(), "manual_click".into())]),
+        )]);
+        let ExecutionResult::Wait(Event::Wait {
+            reason: WaitReason::Stop { .. },
+        }) = it.step().unwrap()
+        else {
+            panic!("expected script to reach final *main stop");
+        };
+        assert_eq!(
+            it.get_variable("continued"),
+            Some(Value::Int(1)),
+            "fresh estag02 call must return to *main rather than re-triggering the popped stop"
+        );
+        assert!(it.call_stack().is_empty());
     }
 
     #[test]
@@ -5639,11 +5736,15 @@ mod tests {
         // 0（显式指定）不等待 → 回退普通计时等待。
         assert!(matches!(
             run_wait_reason("scenario=\"1\""),
-            WaitReason::ScenarioTween { mode: 1 }
+            WaitReason::ScenarioTween { mode: 1, input: 0 }
+        ));
+        assert!(matches!(
+            run_wait_reason("scenario=\"1\" input=\"1\""),
+            WaitReason::ScenarioTween { mode: 1, input: 1 }
         ));
         assert!(matches!(
             run_wait_reason("scenario=\"2\""),
-            WaitReason::ScenarioTween { mode: 2 }
+            WaitReason::ScenarioTween { mode: 2, input: 0 }
         ));
         assert!(matches!(
             run_wait_reason("scenario=\"0\" time=\"100\" input=\"1\""),
