@@ -534,6 +534,23 @@ export function createVideoHost(vfs, canvas, reportStatus, submitVideoFrame) {
 
     const applyDriftControl = (vTime, mTime) => {
       if (!useMaskPair() || entry.restarting || paused) return null;
+      if (!entry.loop && (entry.maskVideo.ended || video.ended)) {
+        // Never keep the remaining stream sync-paused once its companion has ended on a
+        // one-shot video, otherwise WaitReason::VideoLayer can stall forever.
+        video.playbackRate = 1;
+        entry.maskVideo.playbackRate = 1;
+        if (entry.syncPausedVideo && !video.ended) {
+          entry.syncPausedVideo = false;
+          if (video.paused) void video.play().catch(() => {});
+        }
+        if (entry.syncPausedMask && !entry.maskVideo.ended) {
+          entry.syncPausedMask = false;
+          if (entry.maskVideo.paused) {
+            void entry.maskVideo.play().catch(() => { entry.maskFailed = true; });
+          }
+        }
+        return {mode: "locked", videoRate: 1, maskRate: 1, pauseVideo: false, pauseMask: false, hardReset: false};
+      }
       const action = computeMaskSyncAction(vTime, mTime);
       if (action.hardReset) {
         if (entry.loop) {
@@ -716,8 +733,13 @@ export function createVideoHost(vfs, canvas, reportStatus, submitVideoFrame) {
         }
       };
       entry.maskVideo.onended = () => {
-        if (!entry.stopped && entry.loop && useMaskPair() && !entry.restarting) {
+        if (entry.stopped || !useMaskPair() || entry.restarting) return;
+        if (entry.loop) {
           void restartPairedLoop();
+        } else if (entry.syncPausedVideo && !video.ended) {
+          entry.syncPausedVideo = false;
+          video.playbackRate = 1;
+          if (!paused && video.paused) void video.play().catch(() => {});
         }
       };
     }
