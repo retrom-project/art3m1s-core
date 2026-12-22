@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  applySpriteAlphaMask,
   computeCompositeGroupQuad,
   decodeArfpPacket,
   normalizeGroupMaskRgba,
@@ -166,6 +167,35 @@ test("computeCompositeGroupQuad localizes masked composite groups to clipBounds"
   );
   assert.deepEqual(unmasked.transform, [1, 0, 0, 1, 0, 0]);
   assert.deepEqual(unmasked.quadSize, [1920, 1080]);
-  assert.deepEqual(unmasked.uvOffset, [0, 0]);
+  assert.equal(unmasked.uvOffset[0], 0);
+  assert.equal(unmasked.uvOffset[1], 0);
   assert.deepEqual(unmasked.uvScale, [1, 1]);
+});
+
+test("applySpriteAlphaMask supports both opaque grayscale masks and RGBA alpha masks", () => {
+  const sprite = new Uint8Array([
+    100, 150, 200, 255,
+    100, 150, 200, 200,
+    100, 150, 200, 255,
+  ]);
+  const grayMask = new Uint8Array([
+    0, 0, 0, 255,
+    128, 128, 128, 255,
+    255, 255, 255, 255,
+  ]);
+  const resGray = applySpriteAlphaMask(sprite, grayMask);
+  assert.equal(resGray[3], 0);
+  assert.equal(resGray[7], (200 * 128 / 255) | 0);
+  assert.equal(resGray[11], 255);
+
+  // RGBA alpha mask with white RGB everywhere: must read A, not R!
+  const rgbaMask = new Uint8Array([
+    255, 255, 255, 0,
+    255, 255, 255, 128,
+    255, 255, 255, 255,
+  ]);
+  const resRgba = applySpriteAlphaMask(sprite, rgbaMask);
+  assert.equal(resRgba[3], 0);
+  assert.equal(resRgba[7], (200 * 128 / 255) | 0);
+  assert.equal(resRgba[11], 255);
 });

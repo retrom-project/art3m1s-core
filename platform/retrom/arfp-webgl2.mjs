@@ -284,7 +284,7 @@ export function decodeArfpPacket(bytes) {
             start,
             end,
             mask: null,
-            blend: BLEND_PREMULT_ALPHA,
+            blend: BLEND_ALPHA,
             opacity: 1,
             colorMultiply: [1, 1, 1],
             clipBounds: (flags & 1) !== 0 ? clipRaw : null,
@@ -536,6 +536,18 @@ export function normalizeGroupMaskRgba(rgba) {
     out[i + 3] = (77 * rgba[i] + 150 * rgba[i + 1] + 29 * rgba[i + 2]) >> 8;
   }
   return out;
+}
+
+// Applies a sprite-level `lyc mask=` texture onto straight-alpha RGBA pixels,
+// supporting both opaque grayscale masks (luminance) and RGBA alpha masks (alpha).
+export function applySpriteAlphaMask(rgba, maskBytes) {
+  const normMask = normalizeGroupMaskRgba(maskBytes);
+  const merged = new Uint8Array(rgba);
+  const len = Math.min(merged.length, normMask.length);
+  for (let i = 0; i + 3 < len; i += 4) {
+    merged[i + 3] = (merged[i + 3] * normMask[i + 3] / 255) | 0;
+  }
+  return merged;
 }
 
 // Localizes a masked composite group's quad to its mask clipBounds so v_model_position
@@ -974,11 +986,7 @@ export function createArfpRenderer(canvas) {
     if (validMask) {
       const maskBytes = getTextureRgba(maskIndex);
       if (maskBytes && maskBytes.byteLength === rgba.byteLength) {
-        const merged = new Uint8Array(rgba);
-        for (let i = 0; i < merged.length; i += 4) {
-          merged[i + 3] = (merged[i + 3] * maskBytes[i] / 255) | 0;
-        }
-        rgba = merged;
+        rgba = applySpriteAlphaMask(rgba, maskBytes);
       }
     }
     const tex = gl.createTexture();
@@ -1171,6 +1179,10 @@ export function createArfpRenderer(canvas) {
           idx = group.end;
           continue;
         }
+        // Artemis custom GLSL fragment shaders output straight-alpha gl_FragColor
+        // (e.g. cadd/nega/rgb/sepia2 modify RGB even on transparent pixels and multiply
+        // alpha separately), so blend with SRC_ALPHA rather than premultiplied ONE.
+        groupBlend = BLEND_ALPHA;
         maskTexture = group.shader.mask !== null ? getOrUploadTexture(packet, group.shader.mask, null, liveKeys, getTextureRgba) : null;
         userTexture = group.shader.user !== null ? getOrUploadTexture(packet, group.shader.user, null, liveKeys, getTextureRgba) : null;
         uniforms = group.shader.uniforms;
