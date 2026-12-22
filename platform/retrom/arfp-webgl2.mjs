@@ -488,6 +488,7 @@ void main() {
 const GROUP_COMPOSITE_FRAGMENT_300 = `#version 300 es
 precision highp float;
 in vec2 v_uv;
+in vec2 v_model_position;
 out vec4 frag_color;
 
 uniform sampler2D u_texture_fore;
@@ -510,11 +511,53 @@ void main() {
     if (negative != 0.0) {
         rgb = vec3(1.0) - rgb;
     }
-    float mask_alpha = texture(u_texture_mask, v_uv).a;
+    float mask_alpha = texture(u_texture_mask, v_model_position).a;
     float output_alpha = mix(source_alpha, 1.0, opaque) * alpha * mask_alpha;
     frag_color = vec4(rgb * output_alpha, output_alpha);
 }
 `;
+
+// Artemis intermediate_render_mask assets may be either RGBA alpha masks (varying alpha)
+// or opaque grayscale/RGB masks (A=255 everywhere, coverage encoded in luminance).
+export function normalizeGroupMaskRgba(rgba) {
+  let hasAlpha = false;
+  for (let i = 3; i < rgba.length; i += 4) {
+    if (rgba[i] < 255) {
+      hasAlpha = true;
+      break;
+    }
+  }
+  if (hasAlpha) return rgba;
+  const out = new Uint8Array(rgba.length);
+  for (let i = 0; i + 3 < rgba.length; i += 4) {
+    out[i] = rgba[i];
+    out[i + 1] = rgba[i + 1];
+    out[i + 2] = rgba[i + 2];
+    out[i + 3] = (77 * rgba[i] + 150 * rgba[i + 1] + 29 * rgba[i + 2]) >> 8;
+  }
+  return out;
+}
+
+// Localizes a masked composite group's quad to its mask clipBounds so v_model_position
+// samples u_texture_mask over [0,1]^2 of the mask rect while v_uv samples gTarget at
+// matching stage coordinates.
+export function computeCompositeGroupQuad(group, stageW, stageH) {
+  const b = group.kind === "composite" && group.mask !== null ? group.clipBounds : null;
+  if (b && b[2] > 0 && b[3] > 0 && stageW > 0 && stageH > 0) {
+    return {
+      transform: [1, 0, 0, 1, b[0], b[1]],
+      quadSize: [b[2], b[3]],
+      uvOffset: [b[0] / stageW, b[1] / stageH],
+      uvScale: [b[2] / stageW, b[3] / stageH],
+    };
+  }
+  return {
+    transform: [1, 0, 0, 1, 0, 0],
+    quadSize: [stageW, stageH],
+    uvOffset: [0, 0],
+    uvScale: [1, 1],
+  };
+}
 
 const FLIP_VERTEX_300 = `#version 300 es
 precision highp float;
@@ -950,6 +993,28 @@ export function createArfpRenderer(canvas) {
     return tex;
   };
 
+  const getOrUploadGroupMaskTexture = (packet, maskIndex, liveKeys, getTextureRgba) => {
+    const desc = packet.textures[maskIndex];
+    const key = `gmask:${packet.sessionEpoch}:${desc.revision}`;
+    liveKeys.add(key);
+    const cached = textureCache.get(key);
+    if (cached) return cached;
+
+    const raw = getTextureRgba(maskIndex);
+    if (!raw || raw.byteLength !== desc.width * desc.height * 4) return transparentTex;
+    const rgba = normalizeGroupMaskRgba(raw);
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, desc.width, desc.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
+    textureCache.set(key, tex);
+    return tex;
+  };
+
   const getOrCompileGlsl = (epoch, shader, liveShaders) => {
     if (!shader || shader.language !== 1) return null;
     const key = `${epoch}:${shader.revision}`;
@@ -1114,7 +1179,7 @@ export function createArfpRenderer(canvas) {
         uniforms = new Map([["invertMask", new Float32Array([0])]]);
       } else {
         customProgram = groupCompositeProg;
-        maskTexture = group.mask !== null ? getOrUploadTexture(packet, group.mask, null, liveKeys, getTextureRgba) : null;
+        maskTexture = group.mask !== null ? getOrUploadGroupMaskTexture(packet, group.mask, liveKeys, getTextureRgba) : null;
         uniforms = new Map([
           ["alpha", new Float32Array([group.opacity])],
           ["colorMultiply", new Float32Array(group.colorMultiply)],
@@ -1153,12 +1218,13 @@ export function createArfpRenderer(canvas) {
 
       gl.bindFramebuffer(gl.FRAMEBUFFER, targetFbo);
       gl.viewport(0, 0, vpW, vpH);
+      const quad = computeCompositeGroupQuad(group, stageW, stageH);
       drawOne({
         texture: gTarget.tex,
-        transform: [1, 0, 0, 1, 0, 0],
-        quadSize: [stageW, stageH],
-        uvOffset: [0, 0],
-        uvScale: [1, 1],
+        transform: quad.transform,
+        quadSize: quad.quadSize,
+        uvOffset: quad.uvOffset,
+        uvScale: quad.uvScale,
         clipBounds: group.clipBounds,
         opacity: 1,
         colorMultiply: [1, 1, 1],
