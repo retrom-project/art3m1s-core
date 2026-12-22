@@ -256,7 +256,7 @@ impl ScriptIoSession {
         // Stop active host media first so a WouldBlock retry remains idempotent
         // before mutating interpreter or scene state.
         self.audio.reset_for_engine(&mut self.transport)?;
-        self.video.stop_for_shutdown(&mut self.transport)?;
+        self.video.reset_for_engine(&mut self.transport)?;
         self.translations.clear(&mut self.transport);
         self.transition = None;
         self.screenshot = Default::default();

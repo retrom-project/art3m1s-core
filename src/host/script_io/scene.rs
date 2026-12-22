@@ -760,6 +760,7 @@ impl SceneIo {
         self.clock_base_ms = scene.compositor.clock_ms();
         self.clock_origin_ns = frame.map(|frame| frame.monotonic_ns);
         scene.group_sync_layers.clear();
+        scene.pending_sync_layer_events.clear();
         scene.video_frames.clear();
         scene.pending_video_frames.clear();
         scene.edited = edits;
@@ -793,6 +794,7 @@ impl SceneIo {
             scene.emote.clear();
             scene.shaders = Default::default();
             scene.group_sync_layers.clear();
+            scene.pending_sync_layer_events.clear();
             scene.script_status = 0;
             scene.script_status_override = None;
             scene.script_forced_stop = false;

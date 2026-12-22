@@ -238,18 +238,15 @@ impl SceneCallbacks {
         command: EmoteLayerCommand,
     ) -> asb_interpreter::Result<()> {
         let mut scene = self.0.lock().unwrap();
-        let layer = scene
-            .emote
-            .layers
-            .get_mut(id)
-            .ok_or_else(|| emote_error("unknown E-Mote layer"))?;
-        let model = if next {
-            layer
-                .pending
-                .as_mut()
-                .ok_or_else(|| emote_error("no pending E-Mote model"))?
+        let Some(layer) = scene.emote.layers.get_mut(id) else {
+            return Ok(());
+        };
+        let Some(model) = (if next {
+            layer.pending.as_mut()
         } else {
-            &mut layer.active
+            Some(&mut layer.active)
+        }) else {
+            return Ok(());
         };
         model.playback.command(command);
         model.dirty = true;
@@ -286,5 +283,25 @@ impl SceneCallbacks {
     pub(super) fn emote_model_is_timeline_playing(&self, id: &str, next: bool, label: &str) -> bool {
         self.query_emote_model(id, next, |m| m.is_timeline_playing(label))
             .unwrap_or(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_emote_model_ignores_stale_or_missing_layer_handles() {
+        let callbacks = SceneCallbacks(Arc::new(Mutex::new(SceneProjection::default())));
+        assert!(
+            callbacks
+                .update_emote_model("deleted_layer", false, EmoteLayerCommand::Progress { frames: 1.0 })
+                .is_ok()
+        );
+        assert!(
+            callbacks
+                .update_emote_model("deleted_layer", true, EmoteLayerCommand::Pass)
+                .is_ok()
+        );
     }
 }
