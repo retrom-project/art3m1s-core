@@ -450,6 +450,31 @@ pub struct ClickWaitIconPlacement {
 // 字形信息
 // ---------------------------------------------------------------------------
 
+/// 推入字形时快照的有效样式，避免内联 `[font]`/`[exfont]` 在 `[/font]` 弹栈后丢失。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GlyphStyle {
+    /// 正文/注音填充色 RGB（0.0..=1.0）
+    pub color: [f32; 3],
+    /// 描边色 RGB（0.0..=1.0）
+    pub outline_color: [f32; 3],
+    /// 阴影色 RGB（0.0..=1.0）
+    pub shadow_color: [f32; 3],
+    /// 有效描边半径（逻辑像素）
+    pub outline_size: f32,
+    /// 有效阴影偏移距离（逻辑像素）
+    pub shadow_size: f32,
+    /// 有效字号（逻辑像素）
+    pub font_size: f32,
+    /// 行顶到正文 em-box 顶部的距离（spacetop + rubysize + spacemiddle + outline）
+    pub body_top: f32,
+    /// 正文 em-box 顶部以下的行高贡献（body_height + outline + shadow + spacebottom）
+    pub below_body_top: f32,
+    /// 行顶到注音区顶部的距离（spacetop）
+    pub ruby_top: f32,
+    /// 光栅化该字形时使用的缩放后 ascent（用于同行混排字号基线对齐）
+    pub ascent: f32,
+}
+
 /// 单一字形的度量与纹理信息。
 #[derive(Debug, Clone)]
 pub struct GlyphInfo {
@@ -470,6 +495,8 @@ pub struct GlyphInfo {
     pub height: f32,
     /// 该字形到下一个字形的步进距离
     pub advance_x: f32,
+    /// 推入时快照的有效样式；手工构造字形缺省为 None，渲染时回退到消息层当前字体
+    pub style: Option<GlyphStyle>,
 }
 
 /// 一段已经写入消息层的文本位置，用于后台翻译完成后的非阻塞替换。

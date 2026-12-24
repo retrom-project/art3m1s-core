@@ -994,6 +994,7 @@ mod tests {
                 width: 10.0,
                 height: 0.0,
                 advance_x: 10.0,
+                style: None,
             }
         }
 

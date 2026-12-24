@@ -5,11 +5,11 @@ use crate::render_pipeline::draw::{
 };
 use crate::text::backlog::{BacklogPage, BacklogTag};
 use crate::text::render::{
-    ClickWaitIconPlacement, FontDesc, FontState, GlyphIconConfig, GlyphInfo, LinkHitArea,
-    LinkRange, MessageLayer, RubyRange, ScetweenConfig, TextAlignment, TextLayoutConfig,
-    TextRenderer, TextSpanToken,
+    ClickWaitIconPlacement, FontDesc, FontState, GlyphIconConfig, GlyphInfo, GlyphStyle,
+    LinkHitArea, LinkRange, MessageLayer, RubyRange, ScetweenConfig, TextAlignment,
+    TextLayoutConfig, TextRenderer, TextSpanToken,
 };
-use ab_glyph::{Font, FontArc, PxScale, PxScaleFont, ScaleFont};
+use ab_glyph::{Font, FontArc, FontVec, PxScale, PxScaleFont, ScaleFont, VariableFont};
 use glam::{Affine2, Vec2};
 use std::collections::HashMap;
 
@@ -183,6 +183,14 @@ fn replace_layer_span(
     Some(delta)
 }
 
+fn load_font_arc(bytes: Vec<u8>) -> Result<FontArc, String> {
+    let mut font = FontVec::try_from_vec(bytes).map_err(|e| format!("{e}"))?;
+    // Variable fonts (e.g. NotoSansSC[wght].ttf) may default to weight 100 (Thin).
+    // Pin standard regular weight 400; static fonts have no `wght` axis and ignore this.
+    let _ = font.set_variation(b"wght", 400.0);
+    Ok(FontArc::from(font))
+}
+
 fn scaled(font: &Option<FontArc>, scale: PxScale) -> Option<PxScaleFont<&FontArc>> {
     font.as_ref().map(|f| f.as_scaled(scale))
 }
@@ -214,7 +222,17 @@ pub(crate) struct LaidGlyph {
 struct TextLineMetrics {
     line_height: f32,
     body_top: f32,
+    below_body_top: f32,
     ruby_top: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct LineLayout {
+    y: f32,
+    line_height: f32,
+    body_top: f32,
+    ruby_top: f32,
+    max_ascent: f32,
 }
 
 /// 有效描边半径（逻辑像素）。
@@ -423,20 +441,168 @@ fn text_line_metrics(font: &FontDesc, body_height: f32) -> TextLineMetrics {
     let outline_pad = font_outline_size(font);
     let shadow_pad = font_shadow_size(font);
     let body_top = spacetop + ruby_height + spacemiddle + outline_pad;
+    let below_body_top = body_height + outline_pad + shadow_pad + spacebottom;
     TextLineMetrics {
-        line_height: (body_top + body_height + outline_pad + shadow_pad + spacebottom).max(1.0),
+        line_height: (body_top + below_body_top).max(1.0),
         body_top,
+        below_body_top,
         ruby_top: spacetop,
     }
 }
 
+fn body_glyph_style(font: &FontDesc, font_size: f32, body_height: f32, ascent: f32) -> GlyphStyle {
+    let metrics = text_line_metrics(font, body_height);
+    GlyphStyle {
+        color: font.color.as_deref().map(parse).unwrap_or([1.0; 3]),
+        outline_color: font
+            .outline_color
+            .as_deref()
+            .map(parse)
+            .unwrap_or([0.0, 0.0, 0.0]),
+        shadow_color: font
+            .shadow_color
+            .as_deref()
+            .map(parse)
+            .unwrap_or([0.0, 0.0, 0.0]),
+        outline_size: font_outline_size(font),
+        shadow_size: font_shadow_size(font),
+        font_size,
+        body_top: metrics.body_top,
+        below_body_top: metrics.below_body_top,
+        ruby_top: metrics.ruby_top,
+        ascent,
+    }
+}
+
+fn ruby_glyph_style(font: &FontDesc, ruby_size: f32, ascent: f32) -> GlyphStyle {
+    let metrics = text_line_metrics(font, ruby_size);
+    GlyphStyle {
+        color: font.color.as_deref().map(parse).unwrap_or([1.0; 3]),
+        outline_color: font
+            .outline_color
+            .as_deref()
+            .map(parse)
+            .unwrap_or([0.0, 0.0, 0.0]),
+        shadow_color: font
+            .shadow_color
+            .as_deref()
+            .map(parse)
+            .unwrap_or([0.0, 0.0, 0.0]),
+        outline_size: font_ruby_outline_size(font),
+        shadow_size: font_ruby_shadow_size(font),
+        font_size: ruby_size,
+        body_top: metrics.body_top,
+        below_body_top: metrics.below_body_top,
+        ruby_top: metrics.ruby_top,
+        ascent,
+    }
+}
+
+/// 按各行字形快照样式计算逐行垂直排版（累计 y、行高、正文顶偏移与行内最大 ascent）。
+///
+/// 同行内字形均与层默认样式一致时，结果与固定行高 `line * metrics.line_height` 完全等价；
+/// 出现内联 `[font size=...]` / `[exfont]` 并经 `[/font]` 弹栈后，放大行保持自身高度不重叠。
+fn compute_line_layouts(
+    glyphs: &[GlyphInfo],
+    laid: &[LaidGlyph],
+    default_metrics: TextLineMetrics,
+    default_ascent: f32,
+) -> Vec<LineLayout> {
+    let line_count = laid.iter().map(|p| p.line + 1).max().unwrap_or(0);
+    if line_count == 0 {
+        return Vec::new();
+    }
+    #[derive(Clone, Copy)]
+    struct LineAcc {
+        has_content: bool,
+        body_top: f32,
+        below_body_top: f32,
+        ruby_top: f32,
+        max_ascent: f32,
+        newline_style: Option<GlyphStyle>,
+    }
+    let mut accs = vec![
+        LineAcc {
+            has_content: false,
+            body_top: f32::NEG_INFINITY,
+            below_body_top: f32::NEG_INFINITY,
+            ruby_top: default_metrics.ruby_top,
+            max_ascent: f32::NEG_INFINITY,
+            newline_style: None,
+        };
+        line_count
+    ];
+    for (i, g) in glyphs.iter().enumerate() {
+        let Some(pos) = laid.get(i) else {
+            continue;
+        };
+        let acc = &mut accs[pos.line];
+        if g.character == "\n" {
+            if acc.newline_style.is_none() {
+                acc.newline_style = g.style;
+            }
+            continue;
+        }
+        let (bt, below, rt, asc) = match g.style {
+            Some(s) => (s.body_top, s.below_body_top, s.ruby_top, s.ascent),
+            None => (
+                default_metrics.body_top,
+                default_metrics.below_body_top,
+                default_metrics.ruby_top,
+                default_ascent,
+            ),
+        };
+        if !acc.has_content {
+            acc.has_content = true;
+            acc.body_top = bt;
+            acc.below_body_top = below;
+            acc.ruby_top = rt;
+            acc.max_ascent = asc;
+        } else {
+            if bt > acc.body_top {
+                acc.body_top = bt;
+                acc.ruby_top = rt;
+            }
+            acc.below_body_top = acc.below_body_top.max(below);
+            acc.max_ascent = acc.max_ascent.max(asc);
+        }
+    }
+    let mut y = 0.0f32;
+    accs.into_iter()
+        .map(|acc| {
+            let (body_top, below_body_top, ruby_top, max_ascent) = if acc.has_content {
+                (acc.body_top, acc.below_body_top, acc.ruby_top, acc.max_ascent)
+            } else if let Some(s) = acc.newline_style {
+                (s.body_top, s.below_body_top, s.ruby_top, s.ascent)
+            } else {
+                (
+                    default_metrics.body_top,
+                    default_metrics.below_body_top,
+                    default_metrics.ruby_top,
+                    default_ascent,
+                )
+            };
+            let line_height = (body_top + below_body_top).max(1.0);
+            let layout = LineLayout {
+                y,
+                line_height,
+                body_top,
+                ruby_top,
+                max_ascent,
+            };
+            y += line_height;
+            layout
+        })
+        .collect()
+}
+
 /// Artemis `font overflow="1"`：文本超出消息层 `height` 盒高时忽略溢出内容。
 /// 第 0 行始终保留，防止紧凑单行标签因字号略大于盒高而被整行裁空。
-fn line_overflows_box(ly: &MessageLayer, metrics: TextLineMetrics, line: usize) -> bool {
+fn line_overflows_box(ly: &MessageLayer, line_layout: LineLayout, line: usize) -> bool {
     line > 0
         && ly.height > 0.0
         && ly.font.overflow.as_deref() == Some("1")
-        && ((line + 1) as f32 * metrics.line_height) > ly.height + 0.5
+        && (line_layout.y + line_layout.line_height) > ly.height + 0.5
 }
 
 fn align_layout(
@@ -663,14 +829,14 @@ impl GlyphTextRenderer {
     }
 
     pub fn set_font_owned(&mut self, bytes: Vec<u8>) -> Result<(), String> {
-        self.font = Some(FontArc::try_from_vec(bytes).map_err(|e| format!("{e}"))?);
+        self.font = Some(load_font_arc(bytes)?);
         self.next_font_generation = self.next_font_generation.wrapping_add(1);
         self.font_generation = self.next_font_generation;
         Ok(())
     }
 
     pub(crate) fn cache_font(&mut self, face: &str, bytes: Vec<u8>) -> Result<(), String> {
-        let font = FontArc::try_from_vec(bytes).map_err(|e| format!("{e}"))?;
+        let font = load_font_arc(bytes)?;
         self.next_font_generation = self.next_font_generation.wrapping_add(1);
         self.fonts
             .insert(face.to_owned(), (font, self.next_font_generation));
@@ -700,11 +866,11 @@ impl GlyphTextRenderer {
         Some((index, x, y))
     }
 
-    /// 光栅化单个字符（按字号 `sz`），写入 atlas 并返回字形信息。
+    /// 光栅化单个字符（按字号 `sz`），写入 atlas 并返回 `(字形信息, body_height, ascent)`。
     ///
     /// 正文与注音共用该路径（注音按 rubysize 光栅化）。
     /// 未加载字体或字体不含该字形时返回 None。
-    fn rasterize_glyph(&mut self, c: char, sz: f32) -> Option<GlyphInfo> {
+    fn rasterize_glyph(&mut self, c: char, sz: f32) -> Option<(GlyphInfo, f32, f32)> {
         let primary = self.font.as_ref()?;
         let primary_gid = primary.glyph_id(c);
         let fallback_entry = (primary_gid.0 == 0)
@@ -718,6 +884,8 @@ impl GlyphTextRenderer {
         let (font_ref, font_generation, glyph_id) =
             fallback_entry.unwrap_or((primary, self.font_generation, primary_gid));
         let sf = font_ref.as_scaled(PxScale::from(sz));
+        let body_height = sf.height();
+        let ascent = sf.ascent();
         let advance_x = sf.h_advance(glyph_id);
         let Some(q) = sf.outline_glyph(glyph_id.with_scale(sz)) else {
             // Non-control whitespace glyphs (ASCII space, full-width U+3000,
@@ -726,26 +894,31 @@ impl GlyphTextRenderer {
             // horizontal advance. Preserve their advance without allocating an
             // atlas slot or emitting a quad.
             if c.is_whitespace() && !c.is_control() && advance_x > 0.0 {
-                return Some(GlyphInfo {
-                    character: c.to_string(),
-                    texture_id: TextureId(0),
-                    atlas_x: 0.0,
-                    atlas_y: 0.0,
-                    atlas_w: 0.0,
-                    atlas_h: 0.0,
-                    offset_x: 0.0,
-                    offset_y: 0.0,
-                    width: 0.0,
-                    height: 0.0,
-                    advance_x,
-                });
+                return Some((
+                    GlyphInfo {
+                        character: c.to_string(),
+                        texture_id: TextureId(0),
+                        atlas_x: 0.0,
+                        atlas_y: 0.0,
+                        atlas_w: 0.0,
+                        atlas_h: 0.0,
+                        offset_x: 0.0,
+                        offset_y: 0.0,
+                        width: 0.0,
+                        height: 0.0,
+                        advance_x,
+                        style: None,
+                    },
+                    body_height,
+                    ascent,
+                ));
             }
             return None;
         };
         let b = q.px_bounds();
         let w = b.width().ceil() as u32;
         let h = b.height().ceil() as u32;
-        let offset_y = sf.ascent() + b.min.y;
+        let offset_y = ascent + b.min.y;
         let (page, ax, ay, aw, ah) = if w > 0 && h > 0 && w < ATLAS_SZ && h < ATLAS_SZ {
             let key = (font_generation, glyph_id.0, sz.to_bits());
             if let Some(cached) = self.cache.get(&key).copied() {
@@ -791,19 +964,24 @@ impl GlyphTextRenderer {
         } else {
             (0, 0, 0, 0, 0)
         };
-        Some(GlyphInfo {
-            character: c.to_string(),
-            texture_id: TextureId(page as u64),
-            atlas_x: ax as f32,
-            atlas_y: ay as f32,
-            atlas_w: aw as f32,
-            atlas_h: ah as f32,
-            offset_x: b.min.x,
-            offset_y,
-            width: w as f32,
-            height: h as f32,
-            advance_x,
-        })
+        Some((
+            GlyphInfo {
+                character: c.to_string(),
+                texture_id: TextureId(page as u64),
+                atlas_x: ax as f32,
+                atlas_y: ay as f32,
+                atlas_w: aw as f32,
+                atlas_h: ah as f32,
+                offset_x: b.min.x,
+                offset_y,
+                width: w as f32,
+                height: h as f32,
+                advance_x,
+                style: None,
+            },
+            body_height,
+            ascent,
+        ))
     }
 
     /// 确保指定填充字形在给定描边宽度下已在 atlas 中缓存圆形抗锯齿描边槽位。
@@ -1099,9 +1277,9 @@ impl TextRenderer for GlyphTextRenderer {
             .unwrap_or(DEFAULT_MESSAGE_LAYER);
         let ly = self.state.layers.get(lid)?;
         let sz = ly.font.size.unwrap_or(DEFAULT_FONT_SIZE);
-        let body_height = scaled(&self.font, PxScale::from(sz))
-            .map(|sf| sf.height())
-            .unwrap_or(sz);
+        let (body_height, default_ascent) = scaled(&self.font, PxScale::from(sz))
+            .map(|sf| (sf.height(), sf.ascent()))
+            .unwrap_or((sz, sz * 0.8));
         let metrics = text_line_metrics(&ly.font, body_height);
         let lw = if ly.width > 0.0 { ly.width } else { f32::MAX };
         // 与 build_text_commands 走同一套排版，保证图标位置与实际换行一致
@@ -1112,18 +1290,19 @@ impl TextRenderer for GlyphTextRenderer {
             &ly.keep_ranges(),
             TextAlignment::from(ly.font.align.as_deref().unwrap_or("left")),
         );
+        let line_layouts =
+            compute_line_layouts(&ly.text_buffer, &laid, metrics, default_ascent);
         // 最后一个非换行且未因 overflow="1" 被裁掉的字形：图标摆在它的右端
-        let (idx, last) = ly
-            .text_buffer
-            .iter()
-            .enumerate()
-            .rev()
-            .find(|(i, g)| g.character != "\n" && !line_overflows_box(ly, metrics, laid[*i].line))?;
+        let (idx, last) = ly.text_buffer.iter().enumerate().rev().find(|(i, g)| {
+            let line = laid[*i].line;
+            g.character != "\n" && !line_overflows_box(ly, line_layouts[line], line)
+        })?;
         let pos = laid[idx];
+        let line_layout = line_layouts[pos.line];
         Some(ClickWaitIconPlacement {
             layer_id,
             left: ly.left + pos.x + last.advance_x + dx,
-            top: ly.top + metrics.body_top + pos.line as f32 * metrics.line_height + dy,
+            top: ly.top + line_layout.y + line_layout.body_top + dy,
             homing: cfg.homing,
         })
     }
@@ -1146,9 +1325,10 @@ impl TextRenderer for GlyphTextRenderer {
         let glyphs: Vec<GlyphInfo> = content
             .chars()
             .filter_map(|c| {
-                let mut g = self.rasterize_glyph(c, sz)?;
+                let (mut g, body_height, ascent) = self.rasterize_glyph(c, sz)?;
                 let has_ink = g.atlas_w > 0.0 && g.atlas_h > 0.0;
                 g.advance_x = (g.advance_x + glyph_advance_extra(&font, has_ink)).max(0.0);
+                g.style = Some(body_glyph_style(&font, sz, body_height, ascent));
                 Some(g)
             })
             .collect();
@@ -1197,12 +1377,17 @@ impl TextRenderer for GlyphTextRenderer {
     }
 
     fn replace_text_span(&mut self, span: &TextSpanToken, content: &str) -> Option<isize> {
-        let Some(font) = self.state.layers.get(&span.layer_id).and_then(|layer| {
+        let Some((font, existing_style)) = self.state.layers.get(&span.layer_id).and_then(|layer| {
             (layer.generation == span.generation
                 && span.start <= span.end
                 && span.end <= layer.text_buffer.len()
                 && layer.font.face == span.font_face)
-                .then(|| layer.font.clone())
+                .then(|| {
+                    let style = (span.start < span.end)
+                        .then(|| layer.text_buffer[span.start].style)
+                        .flatten();
+                    (layer.font.clone(), style)
+                })
         }) else {
             return None;
         };
@@ -1210,9 +1395,23 @@ impl TextRenderer for GlyphTextRenderer {
         let glyphs: Vec<GlyphInfo> = content
             .chars()
             .filter_map(|c| {
-                let mut g = self.rasterize_glyph(c, span.font_size)?;
+                let (mut g, body_height, ascent) = self.rasterize_glyph(c, span.font_size)?;
                 let has_ink = g.atlas_w > 0.0 && g.atlas_h > 0.0;
-                g.advance_x = (g.advance_x + glyph_advance_extra(&font, has_ink)).max(0.0);
+                let style = match existing_style {
+                    Some(mut s) => {
+                        s.ascent = ascent;
+                        s
+                    }
+                    None => body_glyph_style(&font, span.font_size, body_height, ascent),
+                };
+                let kerning = font.kerning.filter(|v| v.is_finite()).unwrap_or(0.0);
+                let deco = if has_ink {
+                    style.outline_size * 2.0 + style.shadow_size
+                } else {
+                    0.0
+                };
+                g.advance_x = (g.advance_x + deco + kerning).max(0.0);
+                g.style = Some(style);
                 Some(g)
             })
             .collect();
@@ -1231,9 +1430,10 @@ impl TextRenderer for GlyphTextRenderer {
         let sz = layer.font.size.unwrap_or(DEFAULT_FONT_SIZE);
         let scale = PxScale::from(sz);
         // 未加载字体时以字号近似行高，换行字形不依赖光栅化
-        let line_height = scaled(&self.font, scale)
-            .map(|sf| sf.height())
-            .unwrap_or(sz);
+        let (line_height, ascent) = scaled(&self.font, scale)
+            .map(|sf| (sf.height(), sf.ascent()))
+            .unwrap_or((sz, sz * 0.8));
+        let style = body_glyph_style(&layer.font, sz, line_height, ascent);
         // 再现记录：只记实际生效的换行（被 omitblankline 省略的重放时同样省略）
         layer.page_tags.push(BacklogTag::LineBreak);
         layer.text_buffer.push(GlyphInfo {
@@ -1248,6 +1448,7 @@ impl TextRenderer for GlyphTextRenderer {
             width: 0.0,
             height: 0.0,
             advance_x: 0.0,
+            style: Some(style),
         });
     }
 
@@ -1301,9 +1502,10 @@ impl TextRenderer for GlyphTextRenderer {
         let glyphs: Vec<GlyphInfo> = text
             .chars()
             .filter_map(|c| {
-                let mut g = self.rasterize_glyph(c, ruby_sz)?;
+                let (mut g, _, ascent) = self.rasterize_glyph(c, ruby_sz)?;
                 let has_ink = g.atlas_w > 0.0 && g.atlas_h > 0.0;
                 g.advance_x = (g.advance_x + ruby_advance_extra(&font, has_ink)).max(0.0);
+                g.style = Some(ruby_glyph_style(&font, ruby_sz, ascent));
                 Some(g)
             })
             .collect();
@@ -1377,9 +1579,9 @@ impl TextRenderer for GlyphTextRenderer {
             }
             let sz = ly.font.size.unwrap_or(DEFAULT_FONT_SIZE);
             // 未加载字体时以字号近似行高（与 push_line_break 的近似一致）
-            let body_height = scaled(&self.font, PxScale::from(sz))
-                .map(|sf| sf.height())
-                .unwrap_or(sz);
+            let (body_height, default_ascent) = scaled(&self.font, PxScale::from(sz))
+                .map(|sf| (sf.height(), sf.ascent()))
+                .unwrap_or((sz, sz * 0.8));
             let metrics = text_line_metrics(&ly.font, body_height);
             let lw = if ly.width > 0.0 { ly.width } else { f32::MAX };
             let laid = layout_message_layer(
@@ -1389,22 +1591,22 @@ impl TextRenderer for GlyphTextRenderer {
                 &ly.keep_ranges(),
                 TextAlignment::from(ly.font.align.as_deref().unwrap_or("left")),
             );
+            let line_layouts =
+                compute_line_layouts(&ly.text_buffer, &laid, metrics, default_ascent);
             for (idx, link) in ly.links.iter().enumerate() {
                 let end = link.end_or(ly.text_buffer.len());
-                for (x, y, w, h) in
-                    link_line_rects(&ly.text_buffer, &laid, link.start, end, metrics.line_height)
-                {
-                    let line = (y / metrics.line_height).round().max(0.0) as usize;
-                    if line_overflows_box(ly, metrics, line) {
+                for (line, x0, x1) in link_line_spans(&ly.text_buffer, &laid, link.start, end) {
+                    let line_layout = line_layouts[line];
+                    if line_overflows_box(ly, line_layout, line) {
                         continue;
                     }
                     out.push(LinkHitArea {
                         layer_id: lid.clone(),
                         link_index: idx,
-                        left: ly.left + x,
-                        top: ly.top + metrics.body_top + y,
-                        width: w,
-                        height: h,
+                        left: ly.left + x0,
+                        top: ly.top + line_layout.y + line_layout.body_top,
+                        width: x1 - x0,
+                        height: line_layout.line_height,
                         file: link.file.clone(),
                         label: link.label.clone(),
                     });
@@ -1438,9 +1640,9 @@ impl TextRenderer for GlyphTextRenderer {
             return Some((0.0, 0.0, 0.0));
         }
         let sz = ly.font.size.unwrap_or(DEFAULT_FONT_SIZE);
-        let body_height = scaled(&self.font, PxScale::from(sz))
-            .map(|sf| sf.height())
-            .unwrap_or(sz);
+        let (body_height, default_ascent) = scaled(&self.font, PxScale::from(sz))
+            .map(|sf| (sf.height(), sf.ascent()))
+            .unwrap_or((sz, sz * 0.8));
         let metrics = text_line_metrics(&ly.font, body_height);
         let lw = if ly.width > 0.0 { ly.width } else { f32::MAX };
         let laid = layout_message_layer(
@@ -1450,6 +1652,8 @@ impl TextRenderer for GlyphTextRenderer {
             &ly.keep_ranges(),
             TextAlignment::from(ly.font.align.as_deref().unwrap_or("left")),
         );
+        let line_layouts =
+            compute_line_layouts(&ly.text_buffer, &laid, metrics, default_ascent);
 
         let mut overall_width = 0.0f32;
         let mut last_line = 0usize;
@@ -1466,7 +1670,10 @@ impl TextRenderer for GlyphTextRenderer {
                 last_line_width = last_line_width.max(right);
             }
         }
-        let total_height = (last_line as f32 + 1.0) * metrics.line_height;
+        let total_height = line_layouts
+            .get(last_line)
+            .map(|l| l.y + l.line_height)
+            .unwrap_or(metrics.line_height);
         Some((overall_width, total_height, last_line_width))
     }
 
@@ -1551,22 +1758,20 @@ impl TextRenderer for GlyphTextRenderer {
             .layers
             .values()
             .flat_map(|ly| {
-                let body_os = font_outline_size(&ly.font);
-                let ruby_os = font_ruby_outline_size(&ly.font);
+                let default_body_os = font_outline_size(&ly.font);
+                let default_ruby_os = font_ruby_outline_size(&ly.font);
                 let mut reqs = Vec::new();
-                if body_os > 0.0 {
-                    for g in &ly.text_buffer {
-                        if g.character != "\n" && g.atlas_w > 0.0 && g.atlas_h > 0.0 {
-                            reqs.push((g.clone(), body_os));
-                        }
+                for g in &ly.text_buffer {
+                    let os = g.style.map_or(default_body_os, |s| s.outline_size);
+                    if os > 0.0 && g.character != "\n" && g.atlas_w > 0.0 && g.atlas_h > 0.0 {
+                        reqs.push((g.clone(), os));
                     }
                 }
-                if ruby_os > 0.0 {
-                    for r in &ly.rubies {
-                        for g in &r.glyphs {
-                            if g.atlas_w > 0.0 && g.atlas_h > 0.0 {
-                                reqs.push((g.clone(), ruby_os));
-                            }
+                for r in &ly.rubies {
+                    for g in &r.glyphs {
+                        let os = g.style.map_or(default_ruby_os, |s| s.outline_size);
+                        if os > 0.0 && g.atlas_w > 0.0 && g.atlas_h > 0.0 {
+                            reqs.push((g.clone(), os));
                         }
                     }
                 }
@@ -1609,6 +1814,7 @@ impl TextRenderer for GlyphTextRenderer {
                 None => continue,
             };
             let metrics = text_line_metrics(&ly.font, sf.height());
+            let default_ascent = sf.ascent();
             let lw = if ly.width > 0.0 { ly.width } else { f32::MAX };
 
             let color = ly.font.color.as_deref().map(parse).unwrap_or([1.0; 3]);
@@ -1640,6 +1846,8 @@ impl TextRenderer for GlyphTextRenderer {
                 &keep_ranges,
                 TextAlignment::from(ly.font.align.as_deref().unwrap_or("left")),
             );
+            let line_layouts =
+                compute_line_layouts(&ly.text_buffer, &laid, metrics, default_ascent);
             // randomdelay：字符按随机顺序揭示。取相关配置里的随机顺序表，
             // 字符 i 可见当且仅当它的随机槽位 < 已揭示数量
             let random_order = scethweens
@@ -1661,16 +1869,42 @@ impl TextRenderer for GlyphTextRenderer {
                     continue;
                 }
 
-                if g.character == "\n" || line_overflows_box(ly, metrics, laid[i].line) {
+                let line = laid[i].line;
+                let line_layout = line_layouts[line];
+                if g.character == "\n" || line_overflows_box(ly, line_layout, line) {
                     continue;
                 }
 
+                let (
+                    mut g_color,
+                    mut g_outline_c,
+                    mut g_shadow_c,
+                    g_outline_size,
+                    g_shadow_size,
+                    g_ascent,
+                ) = match g.style {
+                    Some(s) => (
+                        s.color,
+                        s.outline_color,
+                        s.shadow_color,
+                        s.outline_size,
+                        s.shadow_size,
+                        s.ascent,
+                    ),
+                    None => (
+                        color,
+                        oc,
+                        shadow_c,
+                        outline_size,
+                        shadow_size,
+                        default_ascent,
+                    ),
+                };
+
                 // 描边向外扩展 outline_size，将填充起点右移 outline_size 使描边左缘贴齐排版格。
-                let fx = ly.left + laid[i].x + g.offset_x + outline_size;
-                let fy = ly.top
-                    + metrics.body_top
-                    + g.offset_y
-                    + laid[i].line as f32 * metrics.line_height;
+                let baseline_shift = (line_layout.max_ascent - g_ascent).max(0.0);
+                let fx = ly.left + laid[i].x + g.offset_x + g_outline_size;
+                let fy = ly.top + line_layout.y + line_layout.body_top + baseline_shift + g.offset_y;
 
                 // 计算每字符的 scetween 动画偏移
                 let anim_offset =
@@ -1678,9 +1912,6 @@ impl TextRenderer for GlyphTextRenderer {
 
                 // link type=1 hover 强调：更改该区间文字/阴影/轮廓颜色
                 // （各颜色缺省 0x000000，见 link 标签文档）
-                let mut g_color = color;
-                let mut g_shadow_c = shadow_c;
-                let mut g_outline_c = oc;
                 if links_enabled
                     && let Some(link) = ly.links.iter().find(|k| {
                         k.hovered && k.link_type == 1 && k.contains_index(i, ly.text_buffer.len())
@@ -1723,8 +1954,8 @@ impl TextRenderer for GlyphTextRenderer {
                         char_rotate,
                     );
 
-                    let outline_slot = if outline_size > 0.0 {
-                        outline_cache_key(g, outline_size)
+                    let outline_slot = if g_outline_size > 0.0 {
+                        outline_cache_key(g, g_outline_size)
                             .and_then(|key| self.outline_cache.get(&key).copied())
                             .and_then(|slot| {
                                 textures
@@ -1737,7 +1968,7 @@ impl TextRenderer for GlyphTextRenderer {
                         None
                     };
 
-                    if shadow_size > 0.0 {
+                    if g_shadow_size > 0.0 {
                         if let Some((slot, otex)) = outline_slot {
                             // 带描边时阴影投射描边外轮廓（与 Artemis 原版一致），
                             // 否则未描边阴影会被同方向描边完全遮挡。
@@ -1751,8 +1982,8 @@ impl TextRenderer for GlyphTextRenderer {
                                 },
                                 transform: page_transform
                                     * char_quad_transform(
-                                        pos_x - slot.pad_logical_x + shadow_size,
-                                        pos_y - slot.pad_logical_y + shadow_size,
+                                        pos_x - slot.pad_logical_x + g_shadow_size,
+                                        pos_y - slot.pad_logical_y + g_shadow_size,
                                         ow,
                                         oh,
                                         char_scale_x,
@@ -1792,8 +2023,8 @@ impl TextRenderer for GlyphTextRenderer {
                                 },
                                 transform: page_transform
                                     * char_quad_transform(
-                                        pos_x + shadow_size,
-                                        pos_y + shadow_size,
+                                        pos_x + g_shadow_size,
+                                        pos_y + g_shadow_size,
                                         g.width,
                                         g.height,
                                         char_scale_x,
@@ -1817,7 +2048,7 @@ impl TextRenderer for GlyphTextRenderer {
                         }
                     }
 
-                    if outline_size > 0.0 {
+                    if g_outline_size > 0.0 {
                         if let Some((slot, otex)) = outline_slot {
                             let ow = g.width + slot.pad_logical_x * 2.0;
                             let oh = g.height + slot.pad_logical_y * 2.0;
@@ -1871,8 +2102,8 @@ impl TextRenderer for GlyphTextRenderer {
                                     },
                                     transform: page_transform
                                         * char_quad_transform(
-                                            pos_x + ox * outline_size,
-                                            pos_y + oy * outline_size,
+                                            pos_x + ox * g_outline_size,
+                                            pos_y + oy * g_outline_size,
                                             g.width,
                                             g.height,
                                             char_scale_x,
@@ -1938,7 +2169,8 @@ impl TextRenderer for GlyphTextRenderer {
                 }
                 // 注音区间不可拆行（keep_ranges），因此整段在同一行
                 let line = laid[r.start].line;
-                if line_overflows_box(ly, metrics, line) {
+                let line_layout = line_layouts[line];
+                if line_overflows_box(ly, line_layout, line) {
                     continue;
                 }
                 let base_x0 = laid[r.start].x;
@@ -1947,7 +2179,7 @@ impl TextRenderer for GlyphTextRenderer {
                 let advances: Vec<f32> = r.glyphs.iter().map(|g| g.advance_x).collect();
                 let rk = ly.font.ruby_kerning.unwrap_or(0.0);
                 let xs = ruby_positions(base_x0, base_x1, &advances, rk);
-                let ruby_top = ly.top + metrics.ruby_top + line as f32 * metrics.line_height;
+                let ruby_top = ly.top + line_layout.y + line_layout.ruby_top;
                 for (g, gx) in r.glyphs.iter().zip(&xs) {
                     if g.atlas_w <= 0.0 || g.atlas_h <= 0.0 {
                         continue;
@@ -1956,15 +2188,32 @@ impl TextRenderer for GlyphTextRenderer {
                     else {
                         continue;
                     };
-                    let rx_pos = ly.left + gx + g.offset_x + ruby_outline_size;
-                    let ry_pos = ruby_top + g.offset_y + ruby_outline_size;
+                    let (r_color, r_outline_c, r_shadow_c, r_outline_size, r_shadow_size) =
+                        match g.style {
+                            Some(s) => (
+                                s.color,
+                                s.outline_color,
+                                s.shadow_color,
+                                s.outline_size,
+                                s.shadow_size,
+                            ),
+                            None => (
+                                color,
+                                oc,
+                                shadow_c,
+                                ruby_outline_size,
+                                ruby_shadow_size,
+                            ),
+                        };
+                    let rx_pos = ly.left + gx + g.offset_x + r_outline_size;
+                    let ry_pos = ruby_top + g.offset_y + r_outline_size;
                     let clip = ClipRect {
                         uv_offset: [g.atlas_x / ATLAS_SZ as f32, g.atlas_y / ATLAS_SZ as f32],
                         uv_scale: [g.atlas_w / ATLAS_SZ as f32, g.atlas_h / ATLAS_SZ as f32],
                         quad_size: [g.width, g.height],
                     };
-                    let outline_slot = if ruby_outline_size > 0.0 {
-                        outline_cache_key(g, ruby_outline_size)
+                    let outline_slot = if r_outline_size > 0.0 {
+                        outline_cache_key(g, r_outline_size)
                             .and_then(|key| self.outline_cache.get(&key).copied())
                             .and_then(|slot| {
                                 textures
@@ -1976,7 +2225,7 @@ impl TextRenderer for GlyphTextRenderer {
                     } else {
                         None
                     };
-                    if ruby_shadow_size > 0.0 {
+                    if r_shadow_size > 0.0 {
                         if let Some((slot, otex)) = outline_slot {
                             let ow = g.width + slot.pad_logical_x * 2.0;
                             let oh = g.height + slot.pad_logical_y * 2.0;
@@ -1988,13 +2237,13 @@ impl TextRenderer for GlyphTextRenderer {
                                 },
                                 transform: page_transform
                                     * Affine2::from_translation(Vec2::new(
-                                        rx_pos - slot.pad_logical_x + ruby_shadow_size,
-                                        ry_pos - slot.pad_logical_y + ruby_shadow_size,
+                                        rx_pos - slot.pad_logical_x + r_shadow_size,
+                                        ry_pos - slot.pad_logical_y + r_shadow_size,
                                     )),
                                 opacity: page_alpha,
                                 blend: BlendMode::Alpha,
                                 color: ColorFilter {
-                                    multiply: shadow_c,
+                                    multiply: r_shadow_c,
                                     grayscale: false,
                                     negative: false,
                                 },
@@ -2024,13 +2273,13 @@ impl TextRenderer for GlyphTextRenderer {
                                 },
                                 transform: page_transform
                                     * Affine2::from_translation(Vec2::new(
-                                        rx_pos + ruby_shadow_size,
-                                        ry_pos + ruby_shadow_size,
+                                        rx_pos + r_shadow_size,
+                                        ry_pos + r_shadow_size,
                                     )),
                                 opacity: page_alpha,
                                 blend: BlendMode::Alpha,
                                 color: ColorFilter {
-                                    multiply: shadow_c,
+                                    multiply: r_shadow_c,
                                     grayscale: false,
                                     negative: false,
                                 },
@@ -2043,7 +2292,7 @@ impl TextRenderer for GlyphTextRenderer {
                             });
                         }
                     }
-                    if ruby_outline_size > 0.0 {
+                    if r_outline_size > 0.0 {
                         if let Some((slot, otex)) = outline_slot {
                             let ow = g.width + slot.pad_logical_x * 2.0;
                             let oh = g.height + slot.pad_logical_y * 2.0;
@@ -2061,7 +2310,7 @@ impl TextRenderer for GlyphTextRenderer {
                                 opacity: page_alpha,
                                 blend: BlendMode::Alpha,
                                 color: ColorFilter {
-                                    multiply: oc,
+                                    multiply: r_outline_c,
                                     grayscale: false,
                                     negative: false,
                                 },
@@ -2092,13 +2341,13 @@ impl TextRenderer for GlyphTextRenderer {
                                     },
                                     transform: page_transform
                                         * Affine2::from_translation(Vec2::new(
-                                            rx_pos + ox * ruby_outline_size,
-                                            ry_pos + oy * ruby_outline_size,
+                                            rx_pos + ox * r_outline_size,
+                                            ry_pos + oy * r_outline_size,
                                         )),
                                     opacity: page_alpha,
                                     blend: BlendMode::Alpha,
                                     color: ColorFilter {
-                                        multiply: oc,
+                                        multiply: r_outline_c,
                                         grayscale: false,
                                         negative: false,
                                     },
@@ -2123,7 +2372,7 @@ impl TextRenderer for GlyphTextRenderer {
                         opacity: page_alpha,
                         blend: BlendMode::Alpha,
                         color: ColorFilter {
-                            multiply: color,
+                            multiply: r_color,
                             grayscale: false,
                             negative: false,
                         },
@@ -2159,13 +2408,12 @@ impl TextRenderer for GlyphTextRenderer {
             {
                 for link in ly.links.iter().filter(|k| k.hovered && k.link_type == 0) {
                     let end = link.end_or(ly.text_buffer.len());
-                    for (x, y, w, h) in link_line_rects(
-                        &ly.text_buffer,
-                        &laid,
-                        link.start,
-                        end,
-                        metrics.line_height,
-                    ) {
+                    for (line, x0, x1) in link_line_spans(&ly.text_buffer, &laid, link.start, end)
+                    {
+                        let line_layout = line_layouts[line];
+                        if line_overflows_box(ly, line_layout, line) {
+                            continue;
+                        }
                         v.push(DrawCommand {
                             texture: tex,
                             size: TextureInfo {
@@ -2174,8 +2422,8 @@ impl TextRenderer for GlyphTextRenderer {
                             },
                             transform: page_transform
                                 * Affine2::from_translation(Vec2::new(
-                                    ly.left + x,
-                                    ly.top + metrics.body_top + y,
+                                    ly.left + x0,
+                                    ly.top + line_layout.y + line_layout.body_top,
                                 )),
                             // 文档为"渐变叠加"；这里先以固定半透明近似，
                             // 呼吸式渐变需要接入帧时钟后再补
@@ -2193,7 +2441,7 @@ impl TextRenderer for GlyphTextRenderer {
                                     wy as f32 / ATLAS_SZ as f32,
                                 ],
                                 uv_scale: [1.0 / ATLAS_SZ as f32, 1.0 / ATLAS_SZ as f32],
-                                quad_size: [w, h],
+                                quad_size: [x1 - x0, line_layout.line_height],
                             },
                             clip_bounds: None,
                             shader: None,
@@ -2507,6 +2755,7 @@ mod tests {
             width,
             height: 0.0,
             advance_x: advance,
+            style: None,
         }
     }
 
@@ -3778,11 +4027,13 @@ mod tests {
         assert!(layer_cmds[2].clip.quad_size[0] > layer_cmds[4].clip.quad_size[0]);
         assert!(layer_cmds[2].clip.quad_size[1] > layer_cmds[4].clip.quad_size[1]);
         // Explicit outline=0 disables outline even if legacy style still mentions "outline".
+        r.push_page_break(None);
         r.apply_font_settings(&HashMap::from([
             ("style".into(), "outline,shadow".into()),
             ("outline".into(), "0".into()),
             ("shadow".into(), "0".into()),
         ]));
+        r.push_text("AB", false);
         let cmds_disabled = r.build_text_commands(&mut provider);
         assert_eq!(cmds_disabled[super::DEFAULT_MESSAGE_LAYER].len(), 2);
     }
@@ -3909,6 +4160,351 @@ mod tests {
         r.push_text("BB", false);
         let cmds_single = r.build_text_commands(&mut provider);
         assert_eq!(cmds_single[super::DEFAULT_MESSAGE_LAYER].len(), 2);
+    }
+
+    /// 构造一个带 `fvar`/`gvar` 表的合成可变字体：`'A'` 在默认 `wght=100` 下为宽 100 em 的细竖条，
+    /// 随 `wght` 增至 900 向右扩展 +400 em（`wght=400` 时宽度 250 em，覆盖率明显更粗）。
+    fn synthetic_variable_wght_font() -> Vec<u8> {
+        fn put16(data: &mut [u8], at: usize, value: u16) {
+            data[at..at + 2].copy_from_slice(&value.to_be_bytes());
+        }
+        fn put32(data: &mut [u8], at: usize, value: u32) {
+            data[at..at + 4].copy_from_slice(&value.to_be_bytes());
+        }
+        let mut head = vec![0; 54];
+        head[0..4].copy_from_slice(&[0, 1, 0, 0]);
+        head[12..16].copy_from_slice(&[0x5f, 0x0f, 0x3c, 0xf5]);
+        put16(&mut head, 18, 1000); // unitsPerEm
+        let mut hhea = vec![0; 36];
+        hhea[0..4].copy_from_slice(&[0, 1, 0, 0]);
+        put16(&mut hhea, 4, 800);
+        put16(&mut hhea, 6, (-200i16) as u16);
+        put16(&mut hhea, 34, 2);
+        let mut maxp = vec![0; 32];
+        put32(&mut maxp, 0, 0x0001_0000);
+        put16(&mut maxp, 4, 2); // numGlyphs = 2
+        put16(&mut maxp, 6, 4); // maxPoints
+        put16(&mut maxp, 8, 1); // maxContours
+        let mut cmap = vec![0; 12 + 262];
+        put16(&mut cmap, 2, 1);
+        put16(&mut cmap, 6, 3);
+        cmap[11] = 12;
+        put16(&mut cmap, 14, 262);
+        cmap[18 + b'A' as usize] = 1;
+        // Glyph 1 ('A'): rectangle (0,0)-(100,700):
+        // p0=(0,0) [X_SAME, Y_SAME], p1=(+100,0) [X_SHORT|X_POS, Y_SAME],
+        // p2=(0,+700) [X_SAME, Y_16], p3=(-100,0) [X_SHORT, Y_SAME]
+        let rect_glyph = vec![
+            0, 1, // numberOfContours = 1
+            0, 0, 0, 0, // xMin=0, yMin=0
+            0, 100, 2, 188, // xMax=100, yMax=700
+            0, 3, // endPtsOfContours[0] = 3
+            0, 0, // instructionLength = 0
+            0x31, 0x33, 0x11, 0x23, // flags: p0..p3
+            100, 100, // x deltas: p1=+100, p3=-100 (short)
+            2, 188, // y delta: p2=+700 (i16)
+        ];
+        let mut hmtx = vec![0; 8];
+        put16(&mut hmtx, 0, 500);
+        put16(&mut hmtx, 4, 700);
+        // fvar: 1 axis ("wght"), min=100.0, default=100.0, max=900.0
+        let mut fvar = vec![0; 36];
+        put16(&mut fvar, 0, 1); // majorVersion
+        put16(&mut fvar, 4, 16); // axesArrayOffset
+        put16(&mut fvar, 6, 2); // reserved
+        put16(&mut fvar, 8, 1); // axisCount
+        put16(&mut fvar, 10, 20); // axisSize
+        fvar[16..20].copy_from_slice(b"wght");
+        put32(&mut fvar, 20, 100u32 << 16); // minValue
+        put32(&mut fvar, 24, 100u32 << 16); // defaultValue
+        put32(&mut fvar, 28, 900u32 << 16); // maxValue
+        put16(&mut fvar, 34, 256); // axisNameID
+        // gvar: 1 tuple at peak +1.0 (wght=900) expanding p1 and p2 X by +400 em.
+        // 4 outline points + 4 phantom points = 8 points total.
+        let mut serialized = Vec::new();
+        serialized.push(0x47); // 16-bit deltas for 8 points (X)
+        for dx in [0i16, 400, 400, 0, 0, 0, 0, 0] {
+            serialized.extend_from_slice(&dx.to_be_bytes());
+        }
+        serialized.push(0x87); // 8 zero deltas (Y)
+        let mut glyph1_gvar = Vec::new();
+        glyph1_gvar.extend_from_slice(&1u16.to_be_bytes()); // tupleVariationCount = 1
+        glyph1_gvar.extend_from_slice(&10u16.to_be_bytes()); // dataOffset = 4 + 6
+        glyph1_gvar.extend_from_slice(&(serialized.len() as u16).to_be_bytes());
+        glyph1_gvar.extend_from_slice(&0x8000u16.to_be_bytes()); // EMBEDDED_PEAK_TUPLE
+        glyph1_gvar.extend_from_slice(&0x4000u16.to_be_bytes()); // peak = +1.0 (F2DOT14)
+        glyph1_gvar.extend_from_slice(&serialized);
+        if glyph1_gvar.len() % 2 != 0 {
+            glyph1_gvar.push(0);
+        }
+        let mut gvar = vec![0; 26];
+        put16(&mut gvar, 0, 1); // majorVersion
+        put16(&mut gvar, 4, 1); // axisCount
+        put32(&mut gvar, 8, 26); // sharedTuplesOffset
+        put16(&mut gvar, 12, 2); // glyphCount
+        put16(&mut gvar, 14, 0); // flags (16-bit offsets / 2)
+        put32(&mut gvar, 16, 26); // glyphVariationDataArrayOffset
+        put16(&mut gvar, 20, 0); // glyph 0 start
+        put16(&mut gvar, 22, 0); // glyph 1 start
+        put16(&mut gvar, 24, (glyph1_gvar.len() / 2) as u16); // glyph 1 end
+        gvar.extend_from_slice(&glyph1_gvar);
+
+        let loca_end = (rect_glyph.len() / 2) as u16;
+        let mut loca = vec![0; 6];
+        put16(&mut loca, 4, loca_end);
+        let tables = [
+            (*b"cmap", cmap),
+            (*b"fvar", fvar),
+            (*b"glyf", rect_glyph),
+            (*b"gvar", gvar),
+            (*b"head", head),
+            (*b"hhea", hhea),
+            (*b"hmtx", hmtx),
+            (*b"loca", loca),
+            (*b"maxp", maxp),
+        ];
+        let mut font = vec![0; 12 + 16 * tables.len()];
+        font[0..4].copy_from_slice(&[0, 1, 0, 0]);
+        put16(&mut font, 4, tables.len() as u16);
+        for (index, (name, table)) in tables.into_iter().enumerate() {
+            let at = 12 + 16 * index;
+            let offset = (font.len() as u32).to_be_bytes();
+            font[at..at + 4].copy_from_slice(&name);
+            font[at + 8..at + 12].copy_from_slice(&offset);
+            font[at + 12..at + 16].copy_from_slice(&(table.len() as u32).to_be_bytes());
+            font.extend_from_slice(&table);
+            font.resize(font.len().next_multiple_of(4), 0);
+        }
+        font
+    }
+
+    fn rasterized_coverage<F: ab_glyph::Font>(font: &F, ch: char, sz: f32) -> f32 {
+        use ab_glyph::ScaleFont;
+        let sf = font.as_scaled(ab_glyph::PxScale::from(sz));
+        let outlined = sf
+            .outline_glyph(sf.glyph_id(ch).with_scale(sz))
+            .expect("test glyph must have vector outline");
+        let mut sum = 0.0f32;
+        outlined.draw(|_, _, cov| sum += cov);
+        sum
+    }
+
+    #[test]
+    fn load_font_arc_pins_variable_font_weight_to_regular_and_keeps_static_unchanged() {
+        use ab_glyph::{FontVec, VariableFont};
+
+        let var_bytes = synthetic_variable_wght_font();
+        let thin_font = FontVec::try_from_vec(var_bytes.clone()).unwrap();
+        let wght = thin_font
+            .variations()
+            .into_iter()
+            .find(|axis| &axis.tag == b"wght")
+            .expect("synthetic variable font must expose wght axis");
+        assert_eq!(wght.default_value, 100.0);
+
+        let mut regular_ref = FontVec::try_from_vec(var_bytes.clone()).unwrap();
+        assert!(regular_ref.set_variation(b"wght", 400.0));
+
+        let loaded = super::load_font_arc(var_bytes.clone()).unwrap();
+        let cov_thin = rasterized_coverage(&thin_font, 'A', 40.0);
+        let cov_regular = rasterized_coverage(&regular_ref, 'A', 40.0);
+        let cov_loaded = rasterized_coverage(&loaded, 'A', 40.0);
+        assert!(
+            cov_loaded > cov_thin * 1.5,
+            "loaded variable font coverage ({cov_loaded}) must be strictly thicker than default wght=100 ({cov_thin})"
+        );
+        assert!(
+            (cov_loaded - cov_regular).abs() < 1e-3,
+            "loaded variable font coverage ({cov_loaded}) must match explicit wght=400 ({cov_regular})"
+        );
+
+        // Both set_font_owned and cache_font paths must rasterize at wght=400.
+        let mut r = GlyphTextRenderer::new();
+        r.cache_font(":host/default-font", var_bytes).unwrap();
+        assert!(r.select_cached_font(":host/default-font"));
+        r.push_text("A", false);
+        let g = &r.font_state().layers[super::DEFAULT_MESSAGE_LAYER].text_buffer[0];
+        assert!(
+            g.width >= 9.0,
+            "cached variable font glyph width at size=40 should reflect wght=400 (~10px), got {}",
+            g.width
+        );
+
+        // Static font without wght axis remains completely unchanged.
+        let static_bytes = synthetic_test_font();
+        let static_raw = FontVec::try_from_vec(static_bytes.clone()).unwrap();
+        let static_loaded = super::load_font_arc(static_bytes).unwrap();
+        assert!(
+            (rasterized_coverage(&static_raw, 'A', 40.0)
+                - rasterized_coverage(&static_loaded, 'A', 40.0))
+            .abs()
+                < 1e-3
+        );
+    }
+
+    #[test]
+    fn inline_font_color_and_decoration_survive_font_pop() {
+        let font = synthetic_test_font();
+        let mut r = GlyphTextRenderer::with_atlas_density(4, 2);
+        r.set_font(&font).unwrap();
+        r.apply_font_settings(&HashMap::from([
+            ("size".into(), "38".into()),
+            ("color".into(), "0xffffff".into()),
+            ("outline".into(), "1".into()),
+            ("outlinecolor".into(), "0x402522".into()),
+            ("shadow".into(), "0".into()),
+        ]));
+        r.push_text("A", false);
+        r.apply_font_settings(&HashMap::from([
+            ("color".into(), "0xdfdfdf".into()),
+            ("outline".into(), "2".into()),
+            ("outlinecolor".into(), "0x112233".into()),
+            ("shadow".into(), "1".into()),
+            ("shadowcolor".into(), "0x445566".into()),
+        ]));
+        r.push_text("B", false);
+        r.font_pop();
+        r.push_text("A", false);
+
+        let mut provider = RecordingProvider::new();
+        let cmds = r.build_text_commands(&mut provider);
+        let layer_cmds = &cmds[super::DEFAULT_MESSAGE_LAYER];
+        // Bucket order: shadows (1 for B) -> outlines (3: A, B, A) -> fills (3: A, B, A) = 7.
+        assert_eq!(layer_cmds.len(), 7);
+        assert_eq!(layer_cmds[0].color.multiply, super::parse("0x445566"));
+        assert_eq!(layer_cmds[1].color.multiply, super::parse("0x402522"));
+        assert_eq!(layer_cmds[2].color.multiply, super::parse("0x112233"));
+        assert_eq!(layer_cmds[3].color.multiply, super::parse("0x402522"));
+        assert_eq!(layer_cmds[4].color.multiply, super::parse("0xffffff"));
+        assert_eq!(layer_cmds[5].color.multiply, super::parse("0xdfdfdf"));
+        assert_eq!(layer_cmds[6].color.multiply, super::parse("0xffffff"));
+    }
+
+    #[test]
+    fn inline_enlarged_font_size_preserves_multiline_height_after_font_pop() {
+        let font = synthetic_test_font();
+        let mut r = GlyphTextRenderer::new();
+        r.set_font(&font).unwrap();
+        r.apply_font_settings(&HashMap::from([
+            ("size".into(), "38".into()),
+            ("outline".into(), "0".into()),
+            ("shadow".into(), "0".into()),
+            ("spacetop".into(), "0".into()),
+            ("spacebottom".into(), "0".into()),
+        ]));
+        // Enlarged multi-line run closed by [/font] before render.
+        r.apply_font_settings(&HashMap::from([("size".into(), "57".into())]));
+        r.push_text("A", false);
+        r.push_line_break();
+        r.push_text("B", false);
+        r.font_pop();
+        r.push_line_break();
+        r.push_text("A", false);
+
+        let mut provider = RecordingProvider::new();
+        let cmds = r.build_text_commands(&mut provider);
+        let fills = &cmds[super::DEFAULT_MESSAGE_LAYER];
+        assert_eq!(fills.len(), 3);
+        let y0 = fills[0].transform.translation.y;
+        let y1 = fills[1].transform.translation.y;
+        let y2 = fills[2].transform.translation.y;
+        // Line 0 and Line 1 are 57px tall (not popped 38px), so row gap is 57px.
+        assert!(
+            ((y1 - y0) - 57.0).abs() < 0.5,
+            "enlarged line 0 -> line 1 vertical step must be ~57px, got {}",
+            y1 - y0
+        );
+        // Line 2 starts below line 1 (y=114) and contains a 38px glyph whose offset_y
+        // differs slightly from 57px, so line 2's top sits cleanly below line 1's bottom.
+        let line1_bottom = y1 + fills[1].clip.quad_size[1];
+        assert!(
+            y2 > line1_bottom,
+            "line 2 (y={y2}) must not overlap enlarged line 1 (bottom={line1_bottom})"
+        );
+        // Total layer height sums actual per-line heights: 57 + 57 + 38 = 152.
+        let (_, total_height, _) = r.active_layer_text_metrics().unwrap();
+        assert!((total_height - 152.0).abs() < 0.5, "got {total_height}");
+
+        // Mixed sizes on the same line: line 0 expands to 57px and aligns baselines.
+        r.push_page_break(None);
+        r.push_text("A", false);
+        r.apply_font_settings(&HashMap::from([("size".into(), "57".into())]));
+        r.push_text("B", false);
+        r.font_pop();
+        r.push_line_break();
+        r.push_text("A", false);
+
+        let cmds_mixed = r.build_text_commands(&mut provider);
+        let mixed_fills = &cmds_mixed[super::DEFAULT_MESSAGE_LAYER];
+        assert_eq!(mixed_fills.len(), 3);
+        let small_bottom_line0 =
+            mixed_fills[0].transform.translation.y + mixed_fills[0].clip.quad_size[1];
+        let big_bottom_line0 =
+            mixed_fills[1].transform.translation.y + mixed_fills[1].clip.quad_size[1];
+        assert!(
+            (small_bottom_line0 - big_bottom_line0).abs() <= 1.5,
+            "mixed-size glyphs on the same line should align baselines: small bottom={small_bottom_line0}, big bottom={big_bottom_line0}"
+        );
+        assert!(
+            mixed_fills[2].transform.translation.y > big_bottom_line0,
+            "line following mixed-size line must start below the 57px glyph"
+        );
+
+        // Auto-wrapped enlarged run (no explicit line break) also preserves 57px row step after [/font].
+        r.push_page_break(None);
+        r.apply_font_settings(&HashMap::from([("width".into(), "90".into())]));
+        r.apply_font_settings(&HashMap::from([("size".into(), "57".into())]));
+        r.push_text("AAAA", false);
+        r.font_pop();
+        let cmds_wrapped = r.build_text_commands(&mut provider);
+        let wrapped_fills = &cmds_wrapped[super::DEFAULT_MESSAGE_LAYER];
+        assert_eq!(wrapped_fills.len(), 4);
+        let mut distinct_ys: Vec<f32> = wrapped_fills
+            .iter()
+            .map(|c| c.transform.translation.y)
+            .collect();
+        distinct_ys.sort_by(|a, b| a.total_cmp(b));
+        distinct_ys.dedup_by(|a, b| (*a - *b).abs() < 0.5);
+        assert!(
+            distinct_ys.len() >= 2,
+            "enlarged 57px text must wrap inside width=90"
+        );
+        assert!(
+            ((distinct_ys[1] - distinct_ys[0]) - 57.0).abs() < 0.5,
+            "auto-wrapped enlarged rows must step by 57px, got {}",
+            distinct_ys[1] - distinct_ys[0]
+        );
+    }
+
+    #[test]
+    fn replace_text_span_preserves_inline_style_after_font_pop() {
+        let font = synthetic_test_font();
+        let mut r = GlyphTextRenderer::new();
+        r.set_font(&font).unwrap();
+        r.apply_font_settings(&HashMap::from([
+            ("size".into(), "38".into()),
+            ("color".into(), "0xffffff".into()),
+        ]));
+        r.apply_font_settings(&HashMap::from([
+            ("size".into(), "57".into()),
+            ("color".into(), "0xdfdfdf".into()),
+        ]));
+        let span = r.push_text_tracked("A", false).unwrap();
+        r.font_pop();
+        r.push_line_break();
+        r.push_text("A", false);
+
+        assert_eq!(r.replace_text_span(&span, "BB"), Some(1));
+
+        let mut provider = RecordingProvider::new();
+        let cmds = r.build_text_commands(&mut provider);
+        let fills = &cmds[super::DEFAULT_MESSAGE_LAYER];
+        assert_eq!(fills.len(), 3);
+        assert_eq!(fills[0].color.multiply, super::parse("0xdfdfdf"));
+        assert_eq!(fills[1].color.multiply, super::parse("0xdfdfdf"));
+        assert_eq!(fills[2].color.multiply, super::parse("0xffffff"));
+        let (_, total_height, _) = r.active_layer_text_metrics().unwrap();
+        assert!((total_height - 95.0).abs() < 0.5, "57 + 38 = 95, got {total_height}");
     }
 }
 
@@ -4041,23 +4637,18 @@ fn scetween_start_value(cfg: &ScetweenConfig) -> (f32, f32, f32, f32, f32, f32) 
     }
 }
 
-/// 计算链接区间 `[start, end)` 在排版结果中的逐行矩形。
-///
-/// 返回 `(x, y, w, h)` 列表（相对消息层原点，未加 layer.left/top）：
-/// 链接跨行时每行一个矩形，矩形高为行高。换行字形（零宽）不参与。
-pub(crate) fn link_line_rects(
+/// 计算链接区间 `[start, end)` 在排版结果中的逐行水平跨度 `(line, x0, x1)`。
+fn link_line_spans(
     glyphs: &[GlyphInfo],
     laid: &[LaidGlyph],
     start: usize,
     end: usize,
-    line_height: f32,
-) -> Vec<(f32, f32, f32, f32)> {
-    let mut out: Vec<(f32, f32, f32, f32)> = Vec::new();
+) -> Vec<(usize, f32, f32)> {
+    let mut out: Vec<(usize, f32, f32)> = Vec::new();
     let end = end.min(glyphs.len()).min(laid.len());
     if start >= end {
         return out;
     }
-    // (行号, 行内最左 X, 行内最右 X)
     let mut cur: Option<(usize, f32, f32)> = None;
     for i in start..end {
         let g = &glyphs[i];
@@ -4069,17 +4660,34 @@ pub(crate) fn link_line_rects(
         let x1 = laid[i].x + g.advance_x;
         cur = match cur {
             Some((l, cx0, cx1)) if l == line => Some((l, cx0.min(x0), cx1.max(x1))),
-            Some((l, cx0, cx1)) => {
-                out.push((cx0, l as f32 * line_height, cx1 - cx0, line_height));
+            Some(prev) => {
+                out.push(prev);
                 Some((line, x0, x1))
             }
             None => Some((line, x0, x1)),
         };
     }
-    if let Some((l, cx0, cx1)) = cur {
-        out.push((cx0, l as f32 * line_height, cx1 - cx0, line_height));
+    if let Some(prev) = cur {
+        out.push(prev);
     }
     out
+}
+
+/// 计算链接区间 `[start, end)` 在排版结果中的逐行矩形。
+///
+/// 返回 `(x, y, w, h)` 列表（相对消息层原点，未加 layer.left/top）：
+/// 链接跨行时每行一个矩形，矩形高为行高。换行字形（零宽）不参与。
+pub(crate) fn link_line_rects(
+    glyphs: &[GlyphInfo],
+    laid: &[LaidGlyph],
+    start: usize,
+    end: usize,
+    line_height: f32,
+) -> Vec<(f32, f32, f32, f32)> {
+    link_line_spans(glyphs, laid, start, end)
+        .into_iter()
+        .map(|(l, x0, x1)| (x0, l as f32 * line_height, x1 - x0, line_height))
+        .collect()
 }
 
 /// 注音串水平居中于正文区间上方时，每个注音字形的 X 起点。

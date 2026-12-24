@@ -31,8 +31,9 @@ pub use hook::{TEXT_HOOK_FLAG_FONT_PRIORITY, TEXT_HOOK_MAGIC, TEXT_HOOK_VERSION,
 pub use inject::FfiTextInject;
 pub use inject::{InjectionChain, TextInject};
 pub use render::{
-    FontDesc, FontMetrics, FontState, GlyphInfo, LinkHitArea, LinkRange, MessageLayer, RubyRange,
-    ScetweenConfig, ScetweenMode, ScetweenSetMode, TextAlignment, TextRenderer, TextSpanToken,
+    FontDesc, FontMetrics, FontState, GlyphInfo, GlyphStyle, LinkHitArea, LinkRange, MessageLayer,
+    RubyRange, ScetweenConfig, ScetweenMode, ScetweenSetMode, TextAlignment, TextRenderer,
+    TextSpanToken,
 };
 
 pub(crate) fn message_layer_scene_id(message_id: &str, layered: bool) -> String {
