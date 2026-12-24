@@ -847,6 +847,21 @@ impl GlyphTextRenderer {
         self.fallback_face = Some(face.to_owned());
     }
 
+    /// 检查缓存字体是否原生覆盖简体中文常用与二级字形。
+    ///
+    /// 用于在外部翻译激活 `font_priority` 时区分“日文专用字体（缺简中字形，需切到默认简中字体）”
+    /// 与“自带完整泛 CJK 字体的游戏资源（如 SourceHanSans-Medium/Bold，应保留原字重与排版风格）”。
+    pub(crate) fn cached_font_supports_sc(&self, face: &str) -> bool {
+        const SC_COVERAGE_PROBE: &[char] = &[
+            '这', '们', '说', '没', '对', '让', '还', '进', '给', '过', '会', '来', '着', '里',
+            '么', '为', '种', '样', '点', '头', '鲷', '邋', '遢', '骤',
+        ];
+        let Some((font, _)) = self.fonts.get(face) else {
+            return false;
+        };
+        SC_COVERAGE_PROBE.iter().all(|&ch| font.glyph_id(ch).0 != 0)
+    }
+
     fn alloc_atlas_region(&mut self, w: u32, h: u32) -> Option<(usize, u32, u32)> {
         for (index, atlas) in self.atlases.iter_mut().enumerate() {
             if let Some((x, y)) = atlas.alloc(w, h) {

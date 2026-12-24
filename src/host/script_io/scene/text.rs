@@ -569,12 +569,20 @@ impl SceneProjection {
     }
 
     fn select_text_face(&mut self) {
-        if self.text.font_priority && self.text.renderer.select_cached_font(DEFAULT_FACE) {
-            return;
-        }
         let key = self.text.renderer.active_font_face().and_then(|face| {
             logical_key(&crate::magic_path::resolve_path(&self.magic_paths, face)).ok()
         });
+        if self.text.font_priority {
+            if let Some(ref key) = key
+                && self.text.renderer.cached_font_supports_sc(key)
+                && self.text.renderer.select_cached_font(key)
+            {
+                return;
+            }
+            if self.text.renderer.select_cached_font(DEFAULT_FACE) {
+                return;
+            }
+        }
         if !key.is_some_and(|key| self.text.renderer.select_cached_font(&key)) {
             self.text.renderer.select_cached_font(DEFAULT_FACE);
         }

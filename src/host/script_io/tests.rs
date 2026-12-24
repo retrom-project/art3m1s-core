@@ -8308,3 +8308,135 @@ fn text_hook_font_priority_prefers_default_font_over_game_font_and_survives_rese
         second_adv[0].1
     );
 }
+
+fn synthetic_sc_font_with_advance(advance: u16) -> Vec<u8> {
+    fn put16(data: &mut [u8], at: usize, value: u16) {
+        data[at..at + 2].copy_from_slice(&value.to_be_bytes());
+    }
+    let mut head = vec![0; 54];
+    head[0..4].copy_from_slice(&[0, 1, 0, 0]);
+    head[12..16].copy_from_slice(&[0x5f, 0x0f, 0x3c, 0xf5]);
+    put16(&mut head, 18, 1000);
+    let mut hhea = vec![0; 36];
+    hhea[0..4].copy_from_slice(&[0, 1, 0, 0]);
+    put16(&mut hhea, 4, 800);
+    put16(&mut hhea, 6, (-200i16) as u16);
+    put16(&mut hhea, 34, 3);
+    // Format 4 cmap (Unicode BMP): individual single-char segments for 'A', 'B', and SC probe chars.
+    let mut chars: Vec<u16> = vec![
+        'A' as u16, 'B' as u16,
+        '这' as u16, '们' as u16, '说' as u16, '没' as u16, '对' as u16, '让' as u16,
+        '还' as u16, '进' as u16, '给' as u16, '过' as u16, '会' as u16, '来' as u16,
+        '着' as u16, '里' as u16, '么' as u16, '为' as u16, '种' as u16, '样' as u16,
+        '点' as u16, '头' as u16, '鲷' as u16, '邋' as u16, '遢' as u16, '骤' as u16,
+    ];
+    chars.sort_unstable();
+    chars.dedup();
+    let sc = (chars.len() + 1) as u16;
+    let mut sub = Vec::new();
+    sub.extend_from_slice(&4u16.to_be_bytes());
+    sub.extend_from_slice(&0u16.to_be_bytes()); // length placeholder
+    sub.extend_from_slice(&0u16.to_be_bytes()); // language
+    sub.extend_from_slice(&(sc * 2).to_be_bytes());
+    let mut sr = 2u16;
+    let mut es = 0u16;
+    while sr * 2 <= sc * 2 {
+        sr *= 2;
+        es += 1;
+    }
+    sub.extend_from_slice(&sr.to_be_bytes());
+    sub.extend_from_slice(&es.to_be_bytes());
+    sub.extend_from_slice(&(sc * 2 - sr).to_be_bytes());
+    for &c in &chars {
+        sub.extend_from_slice(&c.to_be_bytes());
+    }
+    sub.extend_from_slice(&0xFFFFu16.to_be_bytes());
+    sub.extend_from_slice(&0u16.to_be_bytes()); // reservedPad
+    for &c in &chars {
+        sub.extend_from_slice(&c.to_be_bytes());
+    }
+    sub.extend_from_slice(&0xFFFFu16.to_be_bytes());
+    for &c in &chars {
+        let gid: u16 = if c == 'B' as u16 { 2 } else { 1 };
+        let delta = gid.wrapping_sub(c);
+        sub.extend_from_slice(&delta.to_be_bytes());
+    }
+    sub.extend_from_slice(&1u16.to_be_bytes());
+    for _ in 0..sc {
+        sub.extend_from_slice(&0u16.to_be_bytes());
+    }
+    let sub_len = sub.len() as u16;
+    put16(&mut sub, 2, sub_len);
+    let mut cmap = Vec::new();
+    cmap.extend_from_slice(&0u16.to_be_bytes()); // version
+    cmap.extend_from_slice(&1u16.to_be_bytes()); // numTables
+    cmap.extend_from_slice(&3u16.to_be_bytes()); // platformID: Windows
+    cmap.extend_from_slice(&1u16.to_be_bytes()); // encodingID: Unicode BMP
+    cmap.extend_from_slice(&12u32.to_be_bytes()); // offset
+    cmap.extend_from_slice(&sub);
+    let glyph = [
+        0, 1, 0, 0, 0, 0, 1, 244, 2, 188, 0, 3, 0, 0, 0x31, 0x21, 0x11, 0x21, 1, 244, 254, 12, 2,
+        188,
+    ];
+    let mut hmtx = vec![0; 12];
+    for i in 0..3 {
+        put16(&mut hmtx, i * 4, advance);
+    }
+    let tables = [
+        (*b"cmap", cmap),
+        (*b"glyf", glyph.repeat(2)),
+        (*b"head", head),
+        (*b"hhea", hhea),
+        (*b"hmtx", hmtx),
+        (*b"loca", vec![0, 0, 0, 0, 0, 12, 0, 24]),
+        (*b"maxp", vec![0, 0, 0x50, 0, 0, 3]),
+    ];
+    let mut font = vec![0; 12 + 16 * tables.len()];
+    font[0..4].copy_from_slice(&[0, 1, 0, 0]);
+    put16(&mut font, 4, tables.len() as u16);
+    for (index, (name, table)) in tables.into_iter().enumerate() {
+        let at = 12 + 16 * index;
+        let offset = (font.len() as u32).to_be_bytes();
+        font[at..at + 4].copy_from_slice(&name);
+        font[at + 8..at + 12].copy_from_slice(&offset);
+        font[at + 12..at + 16].copy_from_slice(&(table.len() as u32).to_be_bytes());
+        font.extend_from_slice(&table);
+        while font.len() % 4 != 0 {
+            font.push(0);
+        }
+    }
+    font
+}
+
+#[test]
+fn text_hook_font_priority_preserves_game_font_with_sc_coverage() {
+    use crate::text::hook::encode_text_hook;
+
+    let script = br#"*top
+[chgmsg id=adv layered=1]
+[font face="font/pan-cjk-medium.ttf" size=40]
+[print data="A"]
+[stop]
+"#;
+    let (mut session, epoch, mut host) = playback_project(script);
+    session
+        .set_default_font(epoch, &synthetic_sc_font_with_advance(900))
+        .unwrap();
+    host.asset(
+        "font/pan-cjk-medium.ttf",
+        &synthetic_sc_font_with_advance(550),
+    );
+
+    let priority_hook = encode_text_hook(true, &[], &[], &[("A", "这")]);
+    session.set_text_hook(epoch, &priority_hook).unwrap();
+
+    drive_playback_boot(&mut session, &mut host);
+    let adv = session.scene.as_ref().unwrap().layer_glyph_advances("adv");
+    assert_eq!(adv.len(), 1);
+    assert_eq!(adv[0].0, "这");
+    assert!(
+        (adv[0].1 - 22.0).abs() < 0.5,
+        "font_priority=true must preserve game font covering SC (advance 550*40/1000=22), got {}",
+        adv[0].1
+    );
+}
