@@ -8016,3 +8016,295 @@ fn click_wait_icon_stays_hidden_until_text_reveal_completes_at_click_wait() {
         "click-wait icon must hide after leaving click wait"
     );
 }
+
+fn synthetic_font_with_advance(advance: u16) -> Vec<u8> {
+    fn put16(data: &mut [u8], at: usize, value: u16) {
+        data[at..at + 2].copy_from_slice(&value.to_be_bytes());
+    }
+    let mut head = vec![0; 54];
+    head[0..4].copy_from_slice(&[0, 1, 0, 0]);
+    head[12..16].copy_from_slice(&[0x5f, 0x0f, 0x3c, 0xf5]);
+    put16(&mut head, 18, 1000);
+    let mut hhea = vec![0; 36];
+    hhea[0..4].copy_from_slice(&[0, 1, 0, 0]);
+    put16(&mut hhea, 4, 800);
+    put16(&mut hhea, 6, (-200i16) as u16);
+    put16(&mut hhea, 34, 3);
+    let mut cmap = vec![0; 12 + 262];
+    put16(&mut cmap, 2, 1);
+    put16(&mut cmap, 6, 3);
+    cmap[11] = 12;
+    put16(&mut cmap, 14, 262);
+    cmap[18 + b'A' as usize] = 1;
+    cmap[18 + b'B' as usize] = 2;
+    let glyph = [
+        0, 1, 0, 0, 0, 0, 1, 244, 2, 188, 0, 3, 0, 0, 0x31, 0x21, 0x11, 0x21, 1, 244, 254, 12, 2,
+        188,
+    ];
+    let mut hmtx = vec![0; 12];
+    for i in 0..3 {
+        put16(&mut hmtx, i * 4, advance);
+    }
+    let tables = [
+        (*b"cmap", cmap),
+        (*b"glyf", glyph.repeat(2)),
+        (*b"head", head),
+        (*b"hhea", hhea),
+        (*b"hmtx", hmtx),
+        (*b"loca", vec![0, 0, 0, 0, 0, 12, 0, 24]),
+        (*b"maxp", vec![0, 0, 0x50, 0, 0, 3]),
+    ];
+    let mut font = vec![0; 12 + 16 * tables.len()];
+    font[0..4].copy_from_slice(&[0, 1, 0, 0]);
+    put16(&mut font, 4, tables.len() as u16);
+    for (index, (name, table)) in tables.into_iter().enumerate() {
+        let at = 12 + 16 * index;
+        let offset = (font.len() as u32).to_be_bytes();
+        font[at..at + 4].copy_from_slice(&name);
+        font[at + 8..at + 12].copy_from_slice(&offset);
+        font[at + 12..at + 16].copy_from_slice(&(table.len() as u32).to_be_bytes());
+        font.extend_from_slice(&table);
+        font.resize(font.len().next_multiple_of(4), 0);
+    }
+    font
+}
+
+#[test]
+fn text_hook_translates_scenario_speaker_ruby_caption_dialog_and_clears() {
+    use crate::text::BacklogTag;
+    use crate::text::hook::encode_text_hook;
+
+    let script = br#"*top
+[caption data="OldTitle"]
+[chgmsg id=1.80.mw.name layered=1]
+[print data="Shared"]
+[chgmsg id=1.80.mw.adv layered=1]
+[ruby text="A"][print data="AA"][/ruby]
+[ruby text="B"][print data="AB"][/ruby]
+[print data="Shared"]
+[dialog title="DlgTitle" message="DlgBody" varname=ok]
+[wt0]
+[rp]
+[print data="AA"]
+[stop]
+"#;
+    let (mut session, epoch, mut host) = playback_project(script);
+    session.set_default_font(epoch, &test_font()).unwrap();
+
+    // Invalid hook payload and stale epoch must fail without mutating state.
+    assert_eq!(
+        session.set_text_hook(epoch + 1, b"RTXTTHK1"),
+        Err(ProtocolError::Stale)
+    );
+    assert!(matches!(
+        session.set_text_hook(epoch, b"BADMAGIC"),
+        Err(ProtocolError::Argument(_))
+    ));
+
+    let payload = encode_text_hook(
+        true,
+        &[("Shared", "SpeakerTranslated")],
+        &[("1", "FlatKvMustNotHijack")],
+        &[
+            ("OldTitle", "NewTitle"),
+            ("AA", "BB"),
+            ("Shared", "DialogueTranslated"),
+            ("DlgTitle", "TranslatedDlgTitle"),
+            ("DlgBody", "TranslatedDlgBody"),
+        ],
+    );
+    session.set_text_hook(epoch, &payload).unwrap();
+
+    let mut captions = Vec::new();
+    let mut dialogs = Vec::new();
+    let frame = playback_frame(1, 10);
+    for _ in 0..512 {
+        let progress = session.step_queued_frame(frame).unwrap();
+        let mut bytes = vec![0; session.state().control.bytes];
+        let polled = session.poll_events(&mut bytes);
+        bytes.truncate(polled.written_bytes);
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let record_bytes = u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
+            let domain = u16::from_le_bytes(bytes[offset + 6..offset + 8].try_into().unwrap());
+            let kind = u32::from_le_bytes(bytes[offset + 8..offset + 12].try_into().unwrap());
+            let meta_len = u32::from_le_bytes(bytes[offset + 56..offset + 60].try_into().unwrap()) as usize;
+            let meta: Value =
+                serde_json::from_slice(&bytes[offset + 64..offset + 64 + meta_len]).unwrap_or(Value::Null);
+            if domain == Domain::Ui as u16 && kind == UI_CAPTION.kind {
+                captions.push(meta["text"].as_str().unwrap().to_owned());
+            }
+            offset += record_bytes;
+        }
+        for req in decode_requests(&bytes) {
+            if req.identity.service == UI_DIALOG {
+                dialogs.push((
+                    req.metadata["title"].as_str().unwrap().to_owned(),
+                    req.metadata["message"].as_str().unwrap().to_owned(),
+                ));
+                session
+                    .submit_replies(&[reply(&req, json!({"status":"ok","accepted":true}), vec![])])
+                    .unwrap();
+            } else {
+                session.submit_replies(&[host.complete(&req)]).unwrap();
+            }
+        }
+        if progress == ScriptIoProgress::Event {
+            break;
+        }
+    }
+
+    assert_eq!(captions, ["NewTitle"]);
+    assert_eq!(
+        dialogs,
+        [("TranslatedDlgTitle".to_owned(), "TranslatedDlgBody".to_owned())]
+    );
+
+    let snapshot = session.scene.as_ref().unwrap().capture_text().unwrap();
+    let layer_texts = |id: &str| -> Vec<String> {
+        snapshot
+            .layers
+            .iter()
+            .find(|l| l.id == id)
+            .map(|l| {
+                l.tags
+                    .iter()
+                    .filter_map(|tag| match tag {
+                        BacklogTag::Text(text) => Some(text.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    assert_eq!(layer_texts("1.80.mw.name"), ["SpeakerTranslated"]);
+    assert_eq!(
+        layer_texts("1.80.mw.adv"),
+        ["BB", "AB", "DialogueTranslated"]
+    );
+    // Translated base text ("AA" -> "BB") drops ruby "A"; untranslated "AB" keeps ruby "B".
+    assert_eq!(
+        session.scene.as_ref().unwrap().layer_ruby_texts("1.80.mw.adv"),
+        ["B"]
+    );
+
+    // Clearing the text hook (len == 0) restores untranslated output on subsequent lines.
+    session.set_text_hook(epoch, &[]).unwrap();
+    submit_playback_keys(&mut session, epoch, &[(13, true)]);
+    let next_frame = playback_frame(2, 30);
+    assert_eq!(
+        session.step_queued_frame(next_frame).unwrap(),
+        ScriptIoProgress::Event
+    );
+    let after_clear = session.scene.as_ref().unwrap().capture_text().unwrap();
+    let adv_after: Vec<_> = after_clear
+        .layers
+        .iter()
+        .find(|l| l.id == "1.80.mw.adv")
+        .unwrap()
+        .tags
+        .iter()
+        .filter_map(|tag| match tag {
+            BacklogTag::Text(text) => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(adv_after, ["AA"]);
+}
+
+#[test]
+fn text_hook_font_priority_prefers_default_font_over_game_font_and_survives_reset() {
+    use crate::text::hook::encode_text_hook;
+
+    let script = br#"*top
+[jump cond="$g.did_reset==1" label=after_reset]
+[chgmsg id=adv layered=1]
+[font face="font/game.ttf" size=40]
+[print data="A"]
+[wt0]
+[var name=g.did_reset data=1]
+[reset]
+*after_reset
+[chgmsg id=adv layered=1]
+[font face="font/game.ttf" size=40]
+[print data="A"]
+[wt0]
+[rp]
+[font face="font/game.ttf" size=40]
+[print data="A"]
+[stop]
+"#;
+    let (mut session, epoch, mut host) = playback_project(script);
+    // Default CJK font uses advance 900; game font uses advance 400 so we can distinguish them.
+    session
+        .set_default_font(epoch, &synthetic_font_with_advance(900))
+        .unwrap();
+    host.asset("font/game.ttf", &synthetic_font_with_advance(400));
+
+    let priority_hook = encode_text_hook(true, &[], &[], &[("A", "B")]);
+    session.set_text_hook(epoch, &priority_hook).unwrap();
+
+    drive_playback_boot(&mut session, &mut host);
+    let first_adv = session
+        .scene
+        .as_ref()
+        .unwrap()
+        .layer_glyph_advances("adv");
+    assert_eq!(first_adv.len(), 1);
+    assert_eq!(first_adv[0].0, "B");
+    assert!(
+        (first_adv[0].1 - 36.0).abs() < 0.5,
+        "font_priority=true must select DEFAULT_FACE (advance 900*40/1000=36), got {}",
+        first_adv[0].1
+    );
+
+    // Advance across [reset]: both text_hook mapping and font_priority must survive.
+    submit_playback_keys(&mut session, epoch, &[(13, true)]);
+    let reset_frame = playback_frame(2, 30);
+    for _ in 0..256 {
+        let progress = session.step_queued_frame(reset_frame).unwrap();
+        let mut buf = vec![0; 65536];
+        let polled = session.poll_events(&mut buf);
+        buf.truncate(polled.written_bytes);
+        for req in decode_requests(&buf) {
+            session.submit_replies(&[host.complete(&req)]).unwrap();
+        }
+        if progress == ScriptIoProgress::Event {
+            break;
+        }
+    }
+    let after_reset_adv = session
+        .scene
+        .as_ref()
+        .unwrap()
+        .layer_glyph_advances("adv");
+    assert_eq!(after_reset_adv.len(), 1);
+    assert_eq!(after_reset_adv[0].0, "B");
+    assert!(
+        (after_reset_adv[0].1 - 36.0).abs() < 0.5,
+        "font_priority=true must survive [reset], got {}",
+        after_reset_adv[0].1
+    );
+
+    // Clearing the text hook disables font_priority and restores the game font on next font selection.
+    session.set_text_hook(epoch, &[]).unwrap();
+    submit_playback_keys(&mut session, epoch, &[(13, true)]);
+    assert_eq!(
+        session
+            .step_queued_frame(playback_frame(3, 60))
+            .unwrap(),
+        ScriptIoProgress::Event
+    );
+    let second_adv = session
+        .scene
+        .as_ref()
+        .unwrap()
+        .layer_glyph_advances("adv");
+    assert_eq!(second_adv.len(), 1);
+    assert_eq!(second_adv[0].0, "A");
+    assert!(
+        (second_adv[0].1 - 16.0).abs() < 0.5,
+        "clearing hook must allow game font (advance 400*40/1000=16), got {}",
+        second_adv[0].1
+    );
+}

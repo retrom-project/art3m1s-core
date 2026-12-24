@@ -115,6 +115,7 @@ pub struct GlyphTextRenderer {
     font_generation: u64,
     next_font_generation: u64,
     fonts: HashMap<String, (FontArc, u64)>,
+    fallback_face: Option<String>,
     atlases: Vec<Atlas>,
     atlas_limit: usize,
     raster_scale: u32,
@@ -648,6 +649,7 @@ impl GlyphTextRenderer {
             font_generation: 0,
             next_font_generation: 0,
             fonts: HashMap::new(),
+            fallback_face: None,
             atlases: vec![Atlas::new(0)],
             atlas_limit,
             raster_scale,
@@ -675,6 +677,10 @@ impl GlyphTextRenderer {
         Ok(())
     }
 
+    pub(crate) fn set_fallback_font_face(&mut self, face: &str) {
+        self.fallback_face = Some(face.to_owned());
+    }
+
     fn alloc_atlas_region(&mut self, w: u32, h: u32) -> Option<(usize, u32, u32)> {
         for (index, atlas) in self.atlases.iter_mut().enumerate() {
             if let Some((x, y)) = atlas.alloc(w, h) {
@@ -699,8 +705,19 @@ impl GlyphTextRenderer {
     /// 正文与注音共用该路径（注音按 rubysize 光栅化）。
     /// 未加载字体或字体不含该字形时返回 None。
     fn rasterize_glyph(&mut self, c: char, sz: f32) -> Option<GlyphInfo> {
-        let sf = scaled(&self.font, PxScale::from(sz))?;
-        let glyph_id = sf.glyph_id(c);
+        let primary = self.font.as_ref()?;
+        let primary_gid = primary.glyph_id(c);
+        let fallback_entry = (primary_gid.0 == 0)
+            .then(|| {
+                let face = self.fallback_face.as_deref()?;
+                let (fallback, fallback_gen) = self.fonts.get(face)?;
+                let gid = fallback.glyph_id(c);
+                (gid.0 != 0).then_some((fallback, *fallback_gen, gid))
+            })
+            .flatten();
+        let (font_ref, font_generation, glyph_id) =
+            fallback_entry.unwrap_or((primary, self.font_generation, primary_gid));
+        let sf = font_ref.as_scaled(PxScale::from(sz));
         let advance_x = sf.h_advance(glyph_id);
         let Some(q) = sf.outline_glyph(glyph_id.with_scale(sz)) else {
             // Non-control whitespace glyphs (ASCII space, full-width U+3000,
@@ -730,7 +747,7 @@ impl GlyphTextRenderer {
         let h = b.height().ceil() as u32;
         let offset_y = sf.ascent() + b.min.y;
         let (page, ax, ay, aw, ah) = if w > 0 && h > 0 && w < ATLAS_SZ && h < ATLAS_SZ {
-            let key = (self.font_generation, glyph_id.0, sz.to_bits());
+            let key = (font_generation, glyph_id.0, sz.to_bits());
             if let Some(cached) = self.cache.get(&key).copied() {
                 cached
             } else {
@@ -3575,6 +3592,83 @@ mod tests {
         assert_eq!(layer.text_buffer[1].width, 0.0);
         let laid = layout_glyphs(&layer.text_buffer, 500.0, &TextLayoutConfig::default(), &[]);
         assert!(laid[2].x > laid[0].x + layer.text_buffer[0].advance_x);
+    }
+
+    fn synthetic_single_char_font(ch: u8, advance: u16) -> Vec<u8> {
+        fn put16(data: &mut [u8], at: usize, value: u16) {
+            data[at..at + 2].copy_from_slice(&value.to_be_bytes());
+        }
+        let mut head = vec![0; 54];
+        head[0..4].copy_from_slice(&[0, 1, 0, 0]);
+        head[12..16].copy_from_slice(&[0x5f, 0x0f, 0x3c, 0xf5]);
+        put16(&mut head, 18, 1000);
+        let mut hhea = vec![0; 36];
+        hhea[0..4].copy_from_slice(&[0, 1, 0, 0]);
+        put16(&mut hhea, 4, 800);
+        put16(&mut hhea, 6, (-200i16) as u16);
+        put16(&mut hhea, 34, 2);
+        let mut cmap = vec![0; 12 + 262];
+        put16(&mut cmap, 2, 1);
+        put16(&mut cmap, 6, 3);
+        cmap[11] = 12;
+        put16(&mut cmap, 14, 262);
+        cmap[18 + ch as usize] = 1;
+        let rect_glyph = [
+            0, 1, 0, 0, 0, 0, 1, 244, 2, 188, 0, 3, 0, 0, 0x31, 0x21, 0x11, 0x21, 1, 244, 254, 12,
+            2, 188,
+        ];
+        let mut hmtx = vec![0; 8];
+        put16(&mut hmtx, 0, 500);
+        put16(&mut hmtx, 4, advance);
+        let tables = [
+            (*b"cmap", cmap),
+            (*b"glyf", rect_glyph.to_vec()),
+            (*b"head", head),
+            (*b"hhea", hhea),
+            (*b"hmtx", hmtx),
+            (*b"loca", vec![0, 0, 0, 0, 0, 12]),
+            (*b"maxp", vec![0, 0, 0x50, 0, 0, 2]),
+        ];
+        let mut font = vec![0; 12 + 16 * tables.len()];
+        font[0..4].copy_from_slice(&[0, 1, 0, 0]);
+        put16(&mut font, 4, tables.len() as u16);
+        for (index, (name, table)) in tables.into_iter().enumerate() {
+            let at = 12 + 16 * index;
+            let offset = (font.len() as u32).to_be_bytes();
+            font[at..at + 4].copy_from_slice(&name);
+            font[at + 8..at + 12].copy_from_slice(&offset);
+            font[at + 12..at + 16].copy_from_slice(&(table.len() as u32).to_be_bytes());
+            font.extend_from_slice(&table);
+            font.resize(font.len().next_multiple_of(4), 0);
+        }
+        font
+    }
+
+    #[test]
+    fn rasterize_glyph_falls_back_to_fallback_face_for_missing_glyphs() {
+        let primary = synthetic_single_char_font(b'A', 600);
+        let fallback = synthetic_single_char_font(b'B', 900);
+        let mut r = GlyphTextRenderer::new();
+        r.cache_font("game.ttf", primary).unwrap();
+        r.cache_font(":host/default-font", fallback).unwrap();
+        r.set_fallback_font_face(":host/default-font");
+        assert!(r.select_cached_font("game.ttf"));
+
+        r.push_text("AB", false);
+        let layer = r
+            .font_state()
+            .layers
+            .get(super::DEFAULT_MESSAGE_LAYER)
+            .unwrap();
+        assert_eq!(layer.text_buffer.len(), 2);
+        assert_eq!(layer.text_buffer[0].character, "A");
+        assert_eq!(layer.text_buffer[1].character, "B");
+        assert!(layer.text_buffer[0].atlas_w > 0.0);
+        assert!(layer.text_buffer[1].atlas_w > 0.0);
+        assert!(
+            layer.text_buffer[1].advance_x > layer.text_buffer[0].advance_x,
+            "fallback glyph must use fallback font metrics (900 > 600)"
+        );
     }
 
     #[test]

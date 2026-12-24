@@ -316,6 +316,15 @@ pub fn set_default_font(
     )
 }
 
+/// Install or clear (when `bytes` is empty) an in-memory `RTXTTHK1` text hook table.
+pub fn set_text_hook(
+    handle: RuntimeHandle,
+    epoch: u64,
+    bytes: &[u8],
+) -> Result<(), RuntimeError> {
+    with_session(handle, |session| Ok(session.set_text_hook(epoch, bytes)?))
+}
+
 pub fn step(handle: RuntimeHandle, frame: HostFrame) -> Result<ScriptIoProgress, RuntimeError> {
     with_session(handle, |session| {
         let progress = session.step_queued_frame(frame)?;

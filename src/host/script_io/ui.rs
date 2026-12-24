@@ -27,7 +27,11 @@ impl ScriptIoSession {
     pub(super) fn dispatch_ui_event(&mut self) -> Result<Option<ScriptIoProgress>, ProtocolError> {
         match self.scenario_event.as_ref() {
             Some(Event::Caption { data }) => {
-                let body = MessageBody::new(json!({"text": data}).to_string(), vec![])?;
+                let text = self
+                    .text_hook
+                    .resolve_text(data)
+                    .unwrap_or_else(|| data.clone());
+                let body = MessageBody::new(json!({"text": text}).to_string(), vec![])?;
                 self.transport.notify(UI_CAPTION, body)?;
             }
             Some(Event::Exec { command, .. })
@@ -64,20 +68,28 @@ impl ScriptIoSession {
             }) => {
                 let (accepted, text) = if self.dialogs_enabled {
                     if self.dialog_request.is_none() {
+                        let resolved_title = self
+                            .text_hook
+                            .resolve_text(title)
+                            .unwrap_or_else(|| title.clone());
+                        let resolved_message = self
+                            .text_hook
+                            .resolve_text(message)
+                            .unwrap_or_else(|| message.clone());
                         let initial_text = textfield.as_deref().map(|name| {
                             let current = self
                                 .interpreter
                                 .get_variable(name)
                                 .map(|value| value.as_string())
                                 .unwrap_or_default();
-                            if current.is_empty() && !message.is_empty() {
-                                message.clone()
+                            if current.is_empty() && !resolved_message.is_empty() {
+                                resolved_message.clone()
                             } else {
                                 current
                             }
                         });
                         let body = MessageBody::new(
-                            json!({"title": title, "message": message, "allow_cancel": varname.is_some(),
+                            json!({"title": resolved_title, "message": resolved_message, "allow_cancel": varname.is_some(),
                                 "initial_text": initial_text,
                                 "max_characters": textfield_size.map(|size| size.to_string())})
                             .to_string(),

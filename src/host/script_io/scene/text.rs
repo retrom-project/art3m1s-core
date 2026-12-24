@@ -20,6 +20,7 @@ pub(super) struct SceneText {
     pub atlas_revision: u64,
     known_faces: HashSet<String>,
     font_bytes: usize,
+    pub(super) font_priority: bool,
 }
 
 impl Default for SceneText {
@@ -30,6 +31,7 @@ impl Default for SceneText {
             atlas_revision: 0,
             known_faces: HashSet::new(),
             font_bytes: 0,
+            font_priority: false,
         }
     }
 }
@@ -60,14 +62,45 @@ impl ScriptIoSession {
             return Err(ProtocolError::Limit);
         }
         let scene = self.scene.as_ref().ok_or(ProtocolError::State)?;
+        let mut scene = scene.scene.lock().unwrap();
         scene
-            .scene
-            .lock()
-            .unwrap()
             .text
             .renderer
             .set_named_font_bytes(DEFAULT_FACE, bytes.to_vec())
-            .map_err(|_| ProtocolError::Argument("invalid fallback font"))
+            .map_err(|_| ProtocolError::Argument("invalid fallback font"))?;
+        scene.text.renderer.set_fallback_font_face(DEFAULT_FACE);
+        scene.select_text_face();
+        Ok(())
+    }
+
+    pub(in crate::host) fn set_text_hook(
+        &mut self,
+        epoch: u64,
+        bytes: &[u8],
+    ) -> Result<(), ProtocolError> {
+        if epoch != self.transport.state().epoch {
+            return Err(ProtocolError::Stale);
+        }
+        if epoch == 0 || self.faulted {
+            return Err(ProtocolError::State);
+        }
+        let hook = if bytes.is_empty() {
+            crate::text::TextHook::default()
+        } else {
+            if bytes.len() > crate::text::hook::MAX_TEXT_HOOK_BYTES {
+                return Err(ProtocolError::Limit);
+            }
+            crate::text::TextHook::parse(bytes)
+                .map_err(|_| ProtocolError::Argument("invalid text hook"))?
+        };
+        let font_priority = hook.font_priority();
+        self.text_hook = hook;
+        if let Some(scene) = &self.scene {
+            let mut scene = scene.scene.lock().unwrap();
+            scene.text.font_priority = font_priority;
+            scene.select_text_face();
+        }
+        Ok(())
     }
 
     pub(in crate::host::script_io) fn dispatch_text_event(
@@ -76,10 +109,64 @@ impl ScriptIoSession {
         let (Some(scene), Some(event)) = (&self.scene, &self.scenario_event) else {
             return Ok(false);
         };
+        let text_source = if self.text_hook.is_active()
+            && matches!(event, Event::ScenarioText { .. })
+        {
+            self.interpreter
+                .engine_context()
+                .lock()
+                .unwrap()
+                .scenario_text_source
+                .clone()
+        } else {
+            None
+        };
         {
             let mut scene = scene.scene.lock().unwrap();
-            let identity = match event {
-                Event::ScenarioText { content, .. } if self.translation_enabled => {
+            let hooked_event = match event {
+                Event::ScenarioText { content, inline } if self.text_hook.is_active() => {
+                    let active = scene
+                        .text
+                        .renderer
+                        .font_state()
+                        .active_layer
+                        .as_deref()
+                        .unwrap_or(crate::text::glyph::DEFAULT_MESSAGE_LAYER);
+                    let translated = if is_speaker_layer(active) {
+                        self.text_hook.resolve_speaker(content)
+                    } else {
+                        let (script, line) = match text_source.as_ref() {
+                            Some((script, line)) => (Some(script.as_str()), Some(*line)),
+                            None => (None, None),
+                        };
+                        self.text_hook.resolve_with_source(script, line, content)
+                    };
+                    translated.map(|translated| {
+                        // Drop active original-language furigana when the base text is translated.
+                        if translated != *content {
+                            let layer = scene.text.renderer.font_state_mut().active_layer_mut();
+                            if layer.open_ruby.take().is_some()
+                                && let Some(idx) = layer
+                                    .page_tags
+                                    .iter()
+                                    .rposition(|tag| matches!(tag, BacklogTag::RubyStart(_)))
+                            {
+                                layer.page_tags.remove(idx);
+                            }
+                        }
+                        Event::ScenarioText {
+                            content: translated,
+                            inline: *inline,
+                        }
+                    })
+                }
+                _ => None,
+            };
+            let effective_event = hooked_event.as_ref().unwrap_or(event);
+            let identity = match effective_event {
+                Event::ScenarioText { content, .. }
+                    if self.translation_enabled && hooked_event.is_none() =>
+                {
                     let state = scene.text.renderer.font_state();
                     let active = state
                         .active_layer
@@ -98,7 +185,10 @@ impl ScriptIoSession {
                 _ => None,
             };
             let mut span = None;
-            if !scene.apply_text_tracking(event, identity.is_some().then_some(&mut span)) {
+            if !scene.apply_text_tracking(
+                effective_event,
+                identity.is_some().then_some(&mut span),
+            ) {
                 return Ok(false);
             }
             if let Some(identity) = identity {
@@ -395,6 +485,38 @@ impl SceneIo {
             .get(id)
             .and_then(|layer| layer.props.visible)
     }
+
+    #[cfg(test)]
+    pub(in crate::host::script_io) fn layer_glyph_advances(&self, id: &str) -> Vec<(String, f32)> {
+        let scene = self.scene.lock().unwrap();
+        scene
+            .text
+            .renderer
+            .font_state()
+            .layers
+            .get(id)
+            .map(|layer| {
+                layer
+                    .text_buffer
+                    .iter()
+                    .map(|g| (g.character.clone(), g.advance_x))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub(in crate::host::script_io) fn layer_ruby_texts(&self, id: &str) -> Vec<String> {
+        let scene = self.scene.lock().unwrap();
+        scene
+            .text
+            .renderer
+            .font_state()
+            .layers
+            .get(id)
+            .map(|layer| layer.rubies.iter().map(|r| r.text.clone()).collect())
+            .unwrap_or_default()
+    }
 }
 
 impl SceneProjection {
@@ -447,6 +569,9 @@ impl SceneProjection {
     }
 
     fn select_text_face(&mut self) {
+        if self.text.font_priority && self.text.renderer.select_cached_font(DEFAULT_FACE) {
+            return;
+        }
         let key = self.text.renderer.active_font_face().and_then(|face| {
             logical_key(&crate::magic_path::resolve_path(&self.magic_paths, face)).ok()
         });
@@ -626,6 +751,12 @@ impl SceneProjection {
         }
         self.hide_configured_click_wait_icons()
     }
+}
+
+fn is_speaker_layer(layer_id: &str) -> bool {
+    layer_id.split(['.', '_', '/', '-']).any(|part| {
+        part.eq_ignore_ascii_case("name") || part.eq_ignore_ascii_case("speaker")
+    })
 }
 
 fn text_local_point(

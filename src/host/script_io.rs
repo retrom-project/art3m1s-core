@@ -332,6 +332,7 @@ pub struct ScriptIoSession {
     pub(super) open_browser_enabled: bool,
     translations: translation::Translations,
     pub(super) translation_enabled: bool,
+    text_hook: crate::text::TextHook,
     pub(super) shutdown: Shutdown,
     audio: audio::Audio,
     control: control::PlaybackControl,
@@ -412,6 +413,7 @@ impl ScriptIoSession {
             open_browser_enabled: false,
             translations: Default::default(),
             translation_enabled: false,
+            text_hook: Default::default(),
             shutdown: Shutdown::default(),
             audio: Default::default(),
             control: Default::default(),
@@ -549,6 +551,7 @@ impl ScriptIoSession {
         self.dialog_request = None;
         self.http = Default::default();
         self.translations = Default::default();
+        self.text_hook = Default::default();
         self.shutdown = Shutdown::default();
         self.audio = Default::default();
         self.control = Default::default();
@@ -681,6 +684,7 @@ impl ScriptIoSession {
         self.dialog_request = None;
         self.http = Default::default();
         self.translations = Default::default();
+        self.text_hook = Default::default();
         self.shutdown = Shutdown::default();
         self.audio = Default::default();
         self.control = Default::default();

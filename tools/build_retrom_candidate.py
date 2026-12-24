@@ -30,6 +30,7 @@ EXPORTED_FUNCTIONS = [
     "_artemis_latest_render_frame_id",
     "_artemis_open_project",
     "_artemis_set_default_font",
+    "_artemis_set_text_hook",
     "_artemis_step",
     "_artemis_step_background_autosave",
     "_artemis_poll_event",
