@@ -248,6 +248,10 @@ impl Runtime {
         Ok(runtime::set_default_font(self.handle, epoch, bytes)?)
     }
 
+    pub fn set_text_hook(&self, epoch: u64, bytes: &[u8]) -> Result<(), Error> {
+        Ok(runtime::set_text_hook(self.handle, epoch, bytes)?)
+    }
+
     pub fn request_shutdown(&self, epoch: u64) -> Result<(), Error> {
         Ok(runtime::submit_shutdown(self.handle, epoch)?)
     }

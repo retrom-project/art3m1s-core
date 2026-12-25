@@ -96,7 +96,7 @@ function encodeRgbaToPngBytes(doc, capture, targetW, targetH) {
 }
 
 export async function createArtemisSession(wasmFactory, options) {
-  const {canvas, files, readFile, identity, restore, wasmURL, fontURL, onExit, onFailure} = options;
+  const {canvas, files, readFile, identity, restore, wasmURL, fontURL, textHook, onExit, onFailure} = options;
   const doc = canvas?.ownerDocument ?? null;
 
   const [wasmRes, fontRes, vfs] = await Promise.all([
@@ -683,6 +683,32 @@ export async function createArtemisSession(wasmFactory, options) {
       }
     } finally {
       freeBuf(fontBuf);
+    }
+  }
+
+  if (textHook != null) {
+    const hookBytes = textHook instanceof Uint8Array
+      ? textHook
+      : ArrayBuffer.isView(textHook)
+        ? new Uint8Array(textHook.buffer, textHook.byteOffset, textHook.byteLength)
+        : textHook instanceof ArrayBuffer
+          ? new Uint8Array(textHook)
+          : null;
+    if (!hookBytes) {
+      await close();
+      throw new Error("ARTEMIS_TEXT_HOOK_INVALID");
+    }
+    if (typeof wasm._artemis_set_text_hook === "function") {
+      const hookBuf = hookBytes.byteLength > 0 ? allocCopy(hookBytes) : {ptr: 0, len: 0};
+      try {
+        const rc = wasm._artemis_set_text_hook(sessionId, currentEpoch, hookBuf.ptr, hookBuf.len);
+        if (rc !== 0) {
+          await close();
+          throw new Error(`ARTEMIS_SET_TEXT_HOOK_FAILED:${readLastError(sessionId)}`);
+        }
+      } finally {
+        freeBuf(hookBuf);
+      }
     }
   }
 

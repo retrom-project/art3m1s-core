@@ -237,6 +237,28 @@ pub extern "C" fn artemis_set_default_font(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn artemis_set_text_hook(
+    id: u32,
+    epoch: f64,
+    ptr: *const u8,
+    len: usize,
+) -> i32 {
+    with_session(id, -1, |s| {
+        let bytes = read_bytes(ptr, len);
+        match s.runtime.set_text_hook(epoch as u64, bytes) {
+            Ok(()) => {
+                s.last_error.clear();
+                0
+            }
+            Err(e) => {
+                s.last_error = e.to_string();
+                -1
+            }
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn artemis_step(
     id: u32,
     frame_id: f64,
