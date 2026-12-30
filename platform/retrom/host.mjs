@@ -96,7 +96,7 @@ function encodeRgbaToPngBytes(doc, capture, targetW, targetH) {
 }
 
 export async function createArtemisSession(wasmFactory, options) {
-  const {canvas, files, readFile, identity, restore, wasmURL, fontURL, textHook, onExit, onFailure} = options;
+  const {canvas, files, readFile, identity, restore, wasmURL, fontURL, loadFont, textHook, onExit, onFailure} = options;
   const doc = canvas?.ownerDocument ?? null;
 
   const [wasmRes, fontRes, vfs] = await Promise.all([
@@ -104,10 +104,12 @@ export async function createArtemisSession(wasmFactory, options) {
       if (!r.ok) throw new Error("ARTEMIS_WASM_LOAD_FAILED");
       return r.arrayBuffer();
     }),
-    fetch(fontURL).then((r) => {
-      if (!r.ok) throw new Error("ARTEMIS_FONT_LOAD_FAILED");
-      return r.arrayBuffer();
-    }),
+    !loadFont && fontURL
+      ? fetch(fontURL).then((r) => {
+          if (!r.ok) throw new Error("ARTEMIS_FONT_LOAD_FAILED");
+          return r.arrayBuffer();
+        })
+      : Promise.resolve(null),
     openPfsVfs(files, readFile),
   ]);
 
@@ -183,6 +185,17 @@ export async function createArtemisSession(wasmFactory, options) {
   const captures = new Map();
   let closing = null;
   let disposeInput = null;
+  let pendingDefaultFont = null;
+
+  const applyDefaultFont = (fontBytes) => {
+    if (!fontBytes || fontBytes.byteLength === 0 || stopped || currentEpoch <= 0) return true;
+    const fontBuf = allocCopy(fontBytes);
+    try {
+      return wasm._artemis_set_default_font(sessionId, currentEpoch, fontBuf.ptr, fontBuf.len) === 0;
+    } finally {
+      freeBuf(fontBuf);
+    }
+  };
 
   const fail = (err) => {
     if (stopped || faulted) return;
@@ -521,6 +534,13 @@ export async function createArtemisSession(wasmFactory, options) {
     for (let burst = 0; burst < 4096 && !stopped; burst++) {
       if (burst > 0 && performance.now() - burstStart >= 12) break;
       let frame = pendingFrame;
+      if (!frame && pendingDefaultFont && currentEpoch > 0) {
+        const fontBytes = pendingDefaultFont;
+        pendingDefaultFont = null;
+        if (!applyDefaultFont(fontBytes)) {
+          console.warn(`[artemis] deferred default font install failed: ${readLastError(sessionId)}`);
+        }
+      }
       if (!frame) {
         const now = performance.now();
         const dt = Math.min(Math.max(0, now - lastWallMs), 100);
@@ -672,18 +692,36 @@ export async function createArtemisSession(wasmFactory, options) {
   }
   currentEpoch = epoch;
 
-  const fontBytes = new Uint8Array(fontRes);
-  if (fontBytes.byteLength > 0) {
-    const fontBuf = allocCopy(fontBytes);
-    try {
-      const rc = wasm._artemis_set_default_font(sessionId, currentEpoch, fontBuf.ptr, fontBuf.len);
-      if (rc !== 0) {
-        await close();
-        throw new Error(`ARTEMIS_SET_FONT_FAILED:${readLastError(sessionId)}`);
-      }
-    } finally {
-      freeBuf(fontBuf);
+  const fontBytes = fontRes ? new Uint8Array(fontRes) : null;
+  if (fontBytes && fontBytes.byteLength > 0) {
+    if (!applyDefaultFont(fontBytes)) {
+      await close();
+      throw new Error(`ARTEMIS_SET_FONT_FAILED:${readLastError(sessionId)}`);
     }
+  } else if (typeof loadFont === "function") {
+    Promise.resolve()
+      .then(() => loadFont())
+      .then((loaded) => {
+        if (stopped || !loaded) return;
+        const bytes = loaded instanceof Uint8Array
+          ? loaded
+          : ArrayBuffer.isView(loaded)
+            ? new Uint8Array(loaded.buffer, loaded.byteOffset, loaded.byteLength)
+            : loaded instanceof ArrayBuffer
+              ? new Uint8Array(loaded)
+              : null;
+        if (!bytes || bytes.byteLength === 0) return;
+        if (!pendingFrame && currentEpoch > 0) {
+          if (!applyDefaultFont(bytes)) {
+            pendingDefaultFont = bytes;
+          }
+        } else {
+          pendingDefaultFont = bytes;
+        }
+      })
+      .catch((err) => {
+        if (!stopped) console.warn("[artemis] deferred default font load failed:", err);
+      });
   }
 
   if (textHook != null) {

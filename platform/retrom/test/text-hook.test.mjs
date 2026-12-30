@@ -139,3 +139,23 @@ test("createArtemisSession skips textHook when null/undefined and destroys sessi
     assert.equal(calls.some((c) => c.fn === "destroy"), true);
   });
 });
+
+test("createArtemisSession boots without waiting for loadFont and applies default font when ready", async () => {
+  await withMockFetch(async () => {
+    const {factory, calls} = createMockWasmFactory();
+    let resolveFont;
+    const fontPromise = new Promise((resolve) => { resolveFont = resolve; });
+    const session = await createArtemisSession(factory, makeProjectOptions({
+      fontURL: undefined,
+      loadFont: () => fontPromise,
+    }));
+    assert.equal(calls.some((c) => c.fn === "set_default_font"), false);
+    const deferred = new Uint8Array([9, 8, 7, 6]);
+    resolveFont(deferred);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    await session.close();
+    const fontCall = calls.find((c) => c.fn === "set_default_font");
+    assert.ok(fontCall);
+    assert.deepEqual(fontCall.bytes, deferred);
+  });
+});
