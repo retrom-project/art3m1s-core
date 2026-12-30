@@ -536,9 +536,14 @@ export async function createArtemisSession(wasmFactory, options) {
       let frame = pendingFrame;
       if (!frame && pendingDefaultFont && currentEpoch > 0) {
         const fontBytes = pendingDefaultFont;
-        pendingDefaultFont = null;
-        if (!applyDefaultFont(fontBytes)) {
-          console.warn(`[artemis] deferred default font install failed: ${readLastError(sessionId)}`);
+        if (applyDefaultFont(fontBytes)) {
+          pendingDefaultFont = null;
+        } else {
+          const err = readLastError(sessionId);
+          if (!err.includes("current session state")) {
+            pendingDefaultFont = null;
+            console.warn(`[artemis] deferred default font install failed: ${err}`);
+          }
         }
       }
       if (!frame) {
@@ -712,7 +717,9 @@ export async function createArtemisSession(wasmFactory, options) {
               : null;
         if (!bytes || bytes.byteLength === 0) return;
         if (!pendingFrame && currentEpoch > 0) {
-          if (!applyDefaultFont(bytes)) {
+          if (applyDefaultFont(bytes)) {
+            schedulePump();
+          } else {
             pendingDefaultFont = bytes;
           }
         } else {

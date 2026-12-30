@@ -304,7 +304,7 @@ pub fn submit_video_frame(
     })
 }
 
-/// Supply the fallback font for this project before accepting its first frame.
+/// Supply or replace the fallback font for an open project session.
 pub fn set_default_font(
     handle: RuntimeHandle,
     epoch: u64,

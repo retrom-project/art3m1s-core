@@ -8440,3 +8440,47 @@ fn text_hook_font_priority_preserves_game_font_with_sc_coverage() {
         adv[0].1
     );
 }
+
+#[test]
+fn deferred_set_default_font_marks_scene_dirty_and_publishes_glyphs() {
+    let script = br#"*top
+[chgmsg id=adv layered=1]
+[font size=40]
+[print data="A"]
+[stop]
+"#;
+    let (mut session, epoch, mut host) = playback_project(script);
+    drive_display_snapshot(&mut session, &mut host, playback_frame(1, 0));
+
+    // Without a default font installed yet, the scene renders zero glyph sprites and settles clean.
+    let before = session.frames.latest_snapshot().unwrap();
+    assert!(
+        before.sprites.is_empty(),
+        "expected no glyph sprites before default font arrives, got {}",
+        before.sprites.len()
+    );
+    let p2 = session.step_queued_frame(playback_frame(2, 16)).unwrap();
+    assert_eq!(p2, ScriptIoProgress::Event);
+    session.publish_frame(p2).unwrap();
+    assert_eq!(
+        session.frames.latest_snapshot().unwrap().render_frame_id,
+        before.render_frame_id,
+        "idle step before font install must not publish redundant frames"
+    );
+
+    // Installing the default font lazily after boot must succeed, replay unrasterized text,
+    // mark the scene dirty, and publish glyph sprites on the next step.
+    session.set_default_font(epoch, &test_font()).unwrap();
+    let p3 = session.step_queued_frame(playback_frame(3, 32)).unwrap();
+    assert_eq!(p3, ScriptIoProgress::Event);
+    session.publish_frame(p3).unwrap();
+    let after = session.frames.latest_snapshot().unwrap();
+    assert!(
+        after.render_frame_id > before.render_frame_id,
+        "deferred set_default_font must trigger a fresh frame publication"
+    );
+    assert!(
+        !after.sprites.is_empty(),
+        "frame after deferred set_default_font must contain rasterized glyph sprites"
+    );
+}
