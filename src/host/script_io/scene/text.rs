@@ -55,7 +55,7 @@ impl ScriptIoSession {
         if epoch != self.transport.state().epoch {
             return Err(ProtocolError::Stale);
         }
-        if self.faulted || self.frame.is_some() {
+        if epoch == 0 || self.faulted || self.shutdown.is_closing_or_closed() {
             return Err(ProtocolError::State);
         }
         if bytes.len() as u64 > MAX_IMAGE_BYTES {
@@ -70,6 +70,8 @@ impl ScriptIoSession {
             .map_err(|_| ProtocolError::Argument("invalid fallback font"))?;
         scene.text.renderer.set_fallback_font_face(DEFAULT_FACE);
         scene.select_text_face();
+        scene.replay_message_layers_after_default_font();
+        scene.dirty = true;
         Ok(())
     }
 
@@ -99,6 +101,7 @@ impl ScriptIoSession {
             let mut scene = scene.scene.lock().unwrap();
             scene.text.font_priority = font_priority;
             scene.select_text_face();
+            scene.dirty = true;
         }
         Ok(())
     }
@@ -586,6 +589,130 @@ impl SceneProjection {
         if !key.is_some_and(|key| self.text.renderer.select_cached_font(&key)) {
             self.text.renderer.select_cached_font(DEFAULT_FACE);
         }
+    }
+
+    fn replay_message_layers_after_default_font(&mut self) {
+        let replay_ids: Vec<String> = self
+            .text
+            .renderer
+            .font_state()
+            .layers
+            .iter()
+            .filter(|(_, layer)| {
+                layer
+                    .page_tags
+                    .iter()
+                    .any(|tag| matches!(tag, BacklogTag::Text(content) if !content.is_empty()))
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        if replay_ids.is_empty() {
+            return;
+        }
+        let prev_active = self.text.renderer.font_state().active_layer.clone();
+        for id in replay_ids {
+            let Some((
+                tags,
+                saved_font,
+                saved_stack,
+                saved_page_font,
+                saved_left,
+                saved_top,
+                saved_width,
+                saved_height,
+                saved_links,
+                saved_hidden,
+                saved_reveal_index,
+                saved_reveal_clock_ms,
+                saved_reveal_pending,
+            )) = self.text.renderer.font_state_mut().layers.get_mut(&id).map(|layer| {
+                let tags = std::mem::take(&mut layer.page_tags);
+                let saved_font = layer.font.clone();
+                let saved_stack = std::mem::take(&mut layer.font_stack);
+                let saved_page_font = layer.page_font.clone();
+                let saved_left = layer.left;
+                let saved_top = layer.top;
+                let saved_width = layer.width;
+                let saved_height = layer.height;
+                let saved_links = std::mem::take(&mut layer.links);
+                let saved_hidden = layer.text_hidden;
+                let saved_reveal_index = layer.reveal_index;
+                let saved_reveal_clock_ms = layer.reveal_clock_ms;
+                let saved_reveal_pending = layer.reveal_pending;
+                layer.font = if saved_page_font.is_empty() {
+                    saved_font.clone()
+                } else {
+                    FontDesc::from_raw(&saved_page_font)
+                };
+                layer.text_buffer.clear();
+                layer.rubies.clear();
+                layer.open_ruby = None;
+                (
+                    tags,
+                    saved_font,
+                    saved_stack,
+                    saved_page_font,
+                    saved_left,
+                    saved_top,
+                    saved_width,
+                    saved_height,
+                    saved_links,
+                    saved_hidden,
+                    saved_reveal_index,
+                    saved_reveal_clock_ms,
+                    saved_reveal_pending,
+                )
+            }) else {
+                continue;
+            };
+            self.text.renderer.font_state_mut().active_layer = Some(id.clone());
+            self.select_text_face();
+            for tag in tags {
+                match tag {
+                    BacklogTag::Text(content) => self.text.renderer.push_text(&content, false),
+                    BacklogTag::LineBreak => self.text.renderer.push_line_break(),
+                    BacklogTag::Font(settings) => {
+                        self.text.renderer.apply_font_settings(&settings);
+                        self.select_text_face();
+                    }
+                    BacklogTag::RubyStart(text) => self.text.renderer.ruby_start(&text),
+                    BacklogTag::RubyEnd => self.text.renderer.ruby_end(),
+                }
+            }
+            if let Some(layer) = self.text.renderer.font_state_mut().layers.get_mut(&id) {
+                layer.font = saved_font;
+                layer.font_stack = saved_stack;
+                layer.page_font = saved_page_font;
+                layer.left = saved_left;
+                layer.top = saved_top;
+                layer.width = saved_width;
+                layer.height = saved_height;
+                layer.links = saved_links;
+                layer.text_hidden = saved_hidden;
+                if !saved_reveal_pending {
+                    layer.reveal_index = layer.text_buffer.len();
+                    layer.reveal_pending = false;
+                    let max_total: u64 = layer
+                        .scetween
+                        .iter()
+                        .filter(|c| c.mode.is_entrance() != layer.text_hidden)
+                        .map(|c| {
+                            (layer.text_buffer.len().saturating_sub(1) as u64)
+                                .saturating_mul(c.delay_per_char)
+                                .saturating_add(c.time_per_char)
+                        })
+                        .max()
+                        .unwrap_or(0);
+                    layer.reveal_clock_ms = saved_reveal_clock_ms.max(max_total);
+                } else {
+                    layer.reveal_index = saved_reveal_index.min(layer.text_buffer.len());
+                    layer.reveal_clock_ms = saved_reveal_clock_ms;
+                    layer.reveal_pending = true;
+                }
+            }
+        }
+        self.text.renderer.font_state_mut().active_layer = prev_active;
+        self.select_text_face();
     }
 
     fn apply_text(&mut self, event: &Event) -> bool {

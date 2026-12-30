@@ -96,7 +96,7 @@ function encodeRgbaToPngBytes(doc, capture, targetW, targetH) {
 }
 
 export async function createArtemisSession(wasmFactory, options) {
-  const {canvas, files, readFile, identity, restore, wasmURL, fontURL, textHook, onExit, onFailure} = options;
+  const {canvas, files, readFile, identity, restore, wasmURL, fontURL, loadFont, textHook, onExit, onFailure} = options;
   const doc = canvas?.ownerDocument ?? null;
 
   const [wasmRes, fontRes, vfs] = await Promise.all([
@@ -104,10 +104,12 @@ export async function createArtemisSession(wasmFactory, options) {
       if (!r.ok) throw new Error("ARTEMIS_WASM_LOAD_FAILED");
       return r.arrayBuffer();
     }),
-    fetch(fontURL).then((r) => {
-      if (!r.ok) throw new Error("ARTEMIS_FONT_LOAD_FAILED");
-      return r.arrayBuffer();
-    }),
+    !loadFont && fontURL
+      ? fetch(fontURL).then((r) => {
+          if (!r.ok) throw new Error("ARTEMIS_FONT_LOAD_FAILED");
+          return r.arrayBuffer();
+        })
+      : Promise.resolve(null),
     openPfsVfs(files, readFile),
   ]);
 
@@ -183,11 +185,25 @@ export async function createArtemisSession(wasmFactory, options) {
   const captures = new Map();
   let closing = null;
   let disposeInput = null;
+  let pendingDefaultFont = null;
+  let cancelFontRetry = null;
+
+  const applyDefaultFont = (fontBytes) => {
+    if (!fontBytes || fontBytes.byteLength === 0 || stopped || currentEpoch <= 0) return true;
+    const fontBuf = allocCopy(fontBytes);
+    try {
+      return wasm._artemis_set_default_font(sessionId, currentEpoch, fontBuf.ptr, fontBuf.len) === 0;
+    } finally {
+      freeBuf(fontBuf);
+    }
+  };
 
   const fail = (err) => {
     if (stopped || faulted) return;
     faulted = true;
     stopped = true;
+    cancelFontRetry?.();
+    cancelFontRetry = null;
     if (rafId !== null) {
       if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafId);
       else clearInterval(rafId);
@@ -521,6 +537,18 @@ export async function createArtemisSession(wasmFactory, options) {
     for (let burst = 0; burst < 4096 && !stopped; burst++) {
       if (burst > 0 && performance.now() - burstStart >= 12) break;
       let frame = pendingFrame;
+      if (!frame && pendingDefaultFont && currentEpoch > 0) {
+        const fontBytes = pendingDefaultFont;
+        if (applyDefaultFont(fontBytes)) {
+          pendingDefaultFont = null;
+        } else {
+          const err = readLastError(sessionId);
+          if (!err.includes("current session state")) {
+            pendingDefaultFont = null;
+            console.warn(`[artemis] deferred default font install failed: ${err}`);
+          }
+        }
+      }
       if (!frame) {
         const now = performance.now();
         const dt = Math.min(Math.max(0, now - lastWallMs), 100);
@@ -639,6 +667,8 @@ export async function createArtemisSession(wasmFactory, options) {
       await beginGracefulShutdown(false).catch(() => {});
     }
     stopped = true;
+    cancelFontRetry?.();
+    cancelFontRetry = null;
     if (rafId !== null) {
       if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafId);
       else clearInterval(rafId);
@@ -672,18 +702,70 @@ export async function createArtemisSession(wasmFactory, options) {
   }
   currentEpoch = epoch;
 
-  const fontBytes = new Uint8Array(fontRes);
-  if (fontBytes.byteLength > 0) {
-    const fontBuf = allocCopy(fontBytes);
-    try {
-      const rc = wasm._artemis_set_default_font(sessionId, currentEpoch, fontBuf.ptr, fontBuf.len);
-      if (rc !== 0) {
-        await close();
-        throw new Error(`ARTEMIS_SET_FONT_FAILED:${readLastError(sessionId)}`);
-      }
-    } finally {
-      freeBuf(fontBuf);
+  const fontBytes = fontRes ? new Uint8Array(fontRes) : null;
+  if (fontBytes && fontBytes.byteLength > 0) {
+    if (!applyDefaultFont(fontBytes)) {
+      await close();
+      throw new Error(`ARTEMIS_SET_FONT_FAILED:${readLastError(sessionId)}`);
     }
+  } else if (typeof loadFont === "function") {
+    const fontRetryDelaysMs = [2000, 5000, 10000, 20000];
+    const startDeferredFontLoad = (attempt = 0) => {
+      if (stopped) return;
+      Promise.resolve()
+        .then(() => loadFont())
+        .then((loaded) => {
+          if (stopped || !loaded) return;
+          const bytes = loaded instanceof Uint8Array
+            ? loaded
+            : ArrayBuffer.isView(loaded)
+              ? new Uint8Array(loaded.buffer, loaded.byteOffset, loaded.byteLength)
+              : loaded instanceof ArrayBuffer
+                ? new Uint8Array(loaded)
+                : null;
+          if (!bytes || bytes.byteLength === 0) return;
+          if (!pendingFrame && currentEpoch > 0) {
+            if (applyDefaultFont(bytes)) {
+              schedulePump();
+            } else {
+              pendingDefaultFont = bytes;
+            }
+          } else {
+            pendingDefaultFont = bytes;
+          }
+        })
+        .catch((err) => {
+          if (stopped) return;
+          if (attempt === 0) {
+            console.warn("[artemis] deferred default font load failed:", err);
+          }
+          const delayMs = fontRetryDelaysMs[Math.min(attempt, fontRetryDelaysMs.length - 1)];
+          let retryTimer = null;
+          const trigger = () => {
+            cancelFontRetry?.();
+            cancelFontRetry = null;
+            if (!stopped) startDeferredFontLoad(attempt + 1);
+          };
+          const onlineTargets = [...new Set([doc?.defaultView, globalThis].filter(
+            (t) => t && typeof t.addEventListener === "function" && typeof t.removeEventListener === "function",
+          ))];
+          const cleanup = () => {
+            if (retryTimer !== null) {
+              clearTimeout(retryTimer);
+              retryTimer = null;
+            }
+            for (const target of onlineTargets) {
+              target.removeEventListener("online", trigger);
+            }
+          };
+          cancelFontRetry = cleanup;
+          for (const target of onlineTargets) {
+            target.addEventListener("online", trigger, {once: true});
+          }
+          retryTimer = setTimeout(trigger, delayMs);
+        });
+    };
+    startDeferredFontLoad(0);
   }
 
   if (textHook != null) {

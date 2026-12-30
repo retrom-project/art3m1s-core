@@ -2,12 +2,22 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {createArtemisSession} from "../host.mjs";
 
-function createMockWasmFactory({withTextHook = true, textHookRc = 0} = {}) {
+function createMockWasmFactory({withTextHook = true, textHookRc = 0, fontFailures = 0, fontFailureMessage = "operation is not valid in the current session state"} = {}) {
   const calls = [];
   const factory = async () => {
     const memory = new Uint8Array(65536);
     let nextPtr = 16;
     let shutdownRequested = false;
+    let remainingFontFailures = fontFailures;
+    let lastErrorPtr = 0;
+    let lastErrorLen = 0;
+    const setLastError = (msg) => {
+      const encoded = new TextEncoder().encode(msg);
+      lastErrorPtr = nextPtr;
+      nextPtr += Math.max(1, encoded.length);
+      memory.set(encoded, lastErrorPtr);
+      lastErrorLen = encoded.length;
+    };
     const wasm = {
       HEAPU8: memory,
       _artemis_alloc(len) {
@@ -18,8 +28,8 @@ function createMockWasmFactory({withTextHook = true, textHookRc = 0} = {}) {
       _artemis_free() {},
       _artemis_create() { return 1; },
       _artemis_destroy() { calls.push({fn: "destroy"}); },
-      _artemis_last_error_len() { return 0; },
-      _artemis_last_error_ptr() { return 0; },
+      _artemis_last_error_len() { return lastErrorLen; },
+      _artemis_last_error_ptr() { return lastErrorPtr; },
       _artemis_stage_width() { return 640; },
       _artemis_stage_height() { return 360; },
       _artemis_open_project() {
@@ -28,6 +38,12 @@ function createMockWasmFactory({withTextHook = true, textHookRc = 0} = {}) {
       },
       _artemis_set_default_font(sid, epoch, ptr, len) {
         calls.push({fn: "set_default_font", sid, epoch, bytes: memory.slice(ptr, ptr + len)});
+        if (remainingFontFailures > 0) {
+          remainingFontFailures--;
+          setLastError(fontFailureMessage);
+          return -1;
+        }
+        lastErrorLen = 0;
         return 0;
       },
       _artemis_step() {
@@ -137,5 +153,81 @@ test("createArtemisSession skips textHook when null/undefined and destroys sessi
       /ARTEMIS_TEXT_HOOK_INVALID/,
     );
     assert.equal(calls.some((c) => c.fn === "destroy"), true);
+  });
+});
+
+test("createArtemisSession boots without waiting for loadFont and applies default font when ready", async () => {
+  await withMockFetch(async () => {
+    const {factory, calls} = createMockWasmFactory();
+    let resolveFont;
+    const fontPromise = new Promise((resolve) => { resolveFont = resolve; });
+    const session = await createArtemisSession(factory, makeProjectOptions({
+      fontURL: undefined,
+      loadFont: () => fontPromise,
+    }));
+    assert.equal(calls.some((c) => c.fn === "set_default_font"), false);
+    const deferred = new Uint8Array([9, 8, 7, 6]);
+    resolveFont(deferred);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    await session.close();
+    const fontCall = calls.find((c) => c.fn === "set_default_font");
+    assert.ok(fontCall);
+    assert.deepEqual(fontCall.bytes, deferred);
+  });
+});
+
+test("createArtemisSession retries deferred default font after transient session state errors", async () => {
+  await withMockFetch(async () => {
+    const {factory, calls} = createMockWasmFactory({fontFailures: 2});
+    let resolveFont;
+    const fontPromise = new Promise((resolve) => { resolveFont = resolve; });
+    const session = await createArtemisSession(factory, makeProjectOptions({
+      fontURL: undefined,
+      loadFont: () => fontPromise,
+    }));
+    const deferred = new Uint8Array([4, 3, 2, 1]);
+    resolveFont(deferred);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    await session.close();
+    const fontCalls = calls.filter((c) => c.fn === "set_default_font");
+    assert.equal(fontCalls.length, 3);
+    assert.deepEqual(fontCalls[2].bytes, deferred);
+  });
+});
+
+test("createArtemisSession retries deferred loadFont after transient network failure", async () => {
+  await withMockFetch(async () => {
+    const events = new EventTarget();
+    const prevAdd = globalThis.addEventListener;
+    const prevRemove = globalThis.removeEventListener;
+    globalThis.addEventListener = events.addEventListener.bind(events);
+    globalThis.removeEventListener = events.removeEventListener.bind(events);
+    try {
+      const {factory, calls} = createMockWasmFactory();
+      let attempts = 0;
+      const deferred = new Uint8Array([7, 7, 7, 7]);
+      const session = await createArtemisSession(factory, makeProjectOptions({
+        fontURL: undefined,
+        loadFont: async () => {
+          attempts += 1;
+          if (attempts === 1) {
+            throw new Error("CONTENT_IO_NETWORK_FAILED");
+          }
+          return deferred;
+        },
+      }));
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      assert.equal(attempts, 1);
+      events.dispatchEvent(new Event("online"));
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      await session.close();
+      assert.equal(attempts, 2);
+      const fontCall = calls.find((c) => c.fn === "set_default_font");
+      assert.ok(fontCall, "expected set_default_font after loadFont retry succeeded");
+      assert.deepEqual(fontCall.bytes, deferred);
+    } finally {
+      globalThis.addEventListener = prevAdd;
+      globalThis.removeEventListener = prevRemove;
+    }
   });
 });
