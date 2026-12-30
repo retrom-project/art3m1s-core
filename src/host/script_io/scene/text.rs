@@ -70,7 +70,7 @@ impl ScriptIoSession {
             .map_err(|_| ProtocolError::Argument("invalid fallback font"))?;
         scene.text.renderer.set_fallback_font_face(DEFAULT_FACE);
         scene.select_text_face();
-        scene.replay_unrasterized_message_layers();
+        scene.replay_message_layers_after_default_font();
         scene.dirty = true;
         Ok(())
     }
@@ -591,7 +591,7 @@ impl SceneProjection {
         }
     }
 
-    fn replay_unrasterized_message_layers(&mut self) {
+    fn replay_message_layers_after_default_font(&mut self) {
         let replay_ids: Vec<String> = self
             .text
             .renderer
@@ -599,11 +599,10 @@ impl SceneProjection {
             .layers
             .iter()
             .filter(|(_, layer)| {
-                layer.text_buffer.is_empty()
-                    && layer
-                        .page_tags
-                        .iter()
-                        .any(|tag| matches!(tag, BacklogTag::Text(content) if !content.is_empty()))
+                layer
+                    .page_tags
+                    .iter()
+                    .any(|tag| matches!(tag, BacklogTag::Text(content) if !content.is_empty()))
             })
             .map(|(id, _)| id.clone())
             .collect();
@@ -623,6 +622,7 @@ impl SceneProjection {
                 saved_height,
                 saved_links,
                 saved_hidden,
+                saved_reveal_index,
                 saved_reveal_pending,
             )) = self.text.renderer.font_state_mut().layers.get_mut(&id).map(|layer| {
                 let tags = std::mem::take(&mut layer.page_tags);
@@ -635,6 +635,7 @@ impl SceneProjection {
                 let saved_height = layer.height;
                 let saved_links = std::mem::take(&mut layer.links);
                 let saved_hidden = layer.text_hidden;
+                let saved_reveal_index = layer.reveal_index;
                 let saved_reveal_pending = layer.reveal_pending;
                 layer.font = if saved_page_font.is_empty() {
                     saved_font.clone()
@@ -655,6 +656,7 @@ impl SceneProjection {
                     saved_height,
                     saved_links,
                     saved_hidden,
+                    saved_reveal_index,
                     saved_reveal_pending,
                 )
             }) else {
@@ -687,6 +689,9 @@ impl SceneProjection {
                 if !saved_reveal_pending {
                     layer.reveal_index = layer.text_buffer.len();
                     layer.reveal_pending = false;
+                } else {
+                    layer.reveal_index = saved_reveal_index.min(layer.text_buffer.len());
+                    layer.reveal_pending = true;
                 }
             }
         }

@@ -194,3 +194,40 @@ test("createArtemisSession retries deferred default font after transient session
     assert.deepEqual(fontCalls[2].bytes, deferred);
   });
 });
+
+test("createArtemisSession retries deferred loadFont after transient network failure", async () => {
+  await withMockFetch(async () => {
+    const events = new EventTarget();
+    const prevAdd = globalThis.addEventListener;
+    const prevRemove = globalThis.removeEventListener;
+    globalThis.addEventListener = events.addEventListener.bind(events);
+    globalThis.removeEventListener = events.removeEventListener.bind(events);
+    try {
+      const {factory, calls} = createMockWasmFactory();
+      let attempts = 0;
+      const deferred = new Uint8Array([7, 7, 7, 7]);
+      const session = await createArtemisSession(factory, makeProjectOptions({
+        fontURL: undefined,
+        loadFont: async () => {
+          attempts += 1;
+          if (attempts === 1) {
+            throw new Error("CONTENT_IO_NETWORK_FAILED");
+          }
+          return deferred;
+        },
+      }));
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      assert.equal(attempts, 1);
+      events.dispatchEvent(new Event("online"));
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      await session.close();
+      assert.equal(attempts, 2);
+      const fontCall = calls.find((c) => c.fn === "set_default_font");
+      assert.ok(fontCall, "expected set_default_font after loadFont retry succeeded");
+      assert.deepEqual(fontCall.bytes, deferred);
+    } finally {
+      globalThis.addEventListener = prevAdd;
+      globalThis.removeEventListener = prevRemove;
+    }
+  });
+});

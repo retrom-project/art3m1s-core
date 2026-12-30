@@ -186,6 +186,7 @@ export async function createArtemisSession(wasmFactory, options) {
   let closing = null;
   let disposeInput = null;
   let pendingDefaultFont = null;
+  let cancelFontRetry = null;
 
   const applyDefaultFont = (fontBytes) => {
     if (!fontBytes || fontBytes.byteLength === 0 || stopped || currentEpoch <= 0) return true;
@@ -201,6 +202,8 @@ export async function createArtemisSession(wasmFactory, options) {
     if (stopped || faulted) return;
     faulted = true;
     stopped = true;
+    cancelFontRetry?.();
+    cancelFontRetry = null;
     if (rafId !== null) {
       if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafId);
       else clearInterval(rafId);
@@ -664,6 +667,8 @@ export async function createArtemisSession(wasmFactory, options) {
       await beginGracefulShutdown(false).catch(() => {});
     }
     stopped = true;
+    cancelFontRetry?.();
+    cancelFontRetry = null;
     if (rafId !== null) {
       if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafId);
       else clearInterval(rafId);
@@ -704,31 +709,63 @@ export async function createArtemisSession(wasmFactory, options) {
       throw new Error(`ARTEMIS_SET_FONT_FAILED:${readLastError(sessionId)}`);
     }
   } else if (typeof loadFont === "function") {
-    Promise.resolve()
-      .then(() => loadFont())
-      .then((loaded) => {
-        if (stopped || !loaded) return;
-        const bytes = loaded instanceof Uint8Array
-          ? loaded
-          : ArrayBuffer.isView(loaded)
-            ? new Uint8Array(loaded.buffer, loaded.byteOffset, loaded.byteLength)
-            : loaded instanceof ArrayBuffer
-              ? new Uint8Array(loaded)
-              : null;
-        if (!bytes || bytes.byteLength === 0) return;
-        if (!pendingFrame && currentEpoch > 0) {
-          if (applyDefaultFont(bytes)) {
-            schedulePump();
+    const fontRetryDelaysMs = [2000, 5000, 10000, 20000];
+    const startDeferredFontLoad = (attempt = 0) => {
+      if (stopped) return;
+      Promise.resolve()
+        .then(() => loadFont())
+        .then((loaded) => {
+          if (stopped || !loaded) return;
+          const bytes = loaded instanceof Uint8Array
+            ? loaded
+            : ArrayBuffer.isView(loaded)
+              ? new Uint8Array(loaded.buffer, loaded.byteOffset, loaded.byteLength)
+              : loaded instanceof ArrayBuffer
+                ? new Uint8Array(loaded)
+                : null;
+          if (!bytes || bytes.byteLength === 0) return;
+          if (!pendingFrame && currentEpoch > 0) {
+            if (applyDefaultFont(bytes)) {
+              schedulePump();
+            } else {
+              pendingDefaultFont = bytes;
+            }
           } else {
             pendingDefaultFont = bytes;
           }
-        } else {
-          pendingDefaultFont = bytes;
-        }
-      })
-      .catch((err) => {
-        if (!stopped) console.warn("[artemis] deferred default font load failed:", err);
-      });
+        })
+        .catch((err) => {
+          if (stopped) return;
+          if (attempt === 0) {
+            console.warn("[artemis] deferred default font load failed:", err);
+          }
+          const delayMs = fontRetryDelaysMs[Math.min(attempt, fontRetryDelaysMs.length - 1)];
+          let retryTimer = null;
+          const trigger = () => {
+            cancelFontRetry?.();
+            cancelFontRetry = null;
+            if (!stopped) startDeferredFontLoad(attempt + 1);
+          };
+          const onlineTargets = [...new Set([doc?.defaultView, globalThis].filter(
+            (t) => t && typeof t.addEventListener === "function" && typeof t.removeEventListener === "function",
+          ))];
+          const cleanup = () => {
+            if (retryTimer !== null) {
+              clearTimeout(retryTimer);
+              retryTimer = null;
+            }
+            for (const target of onlineTargets) {
+              target.removeEventListener("online", trigger);
+            }
+          };
+          cancelFontRetry = cleanup;
+          for (const target of onlineTargets) {
+            target.addEventListener("online", trigger, {once: true});
+          }
+          retryTimer = setTimeout(trigger, delayMs);
+        });
+    };
+    startDeferredFontLoad(0);
   }
 
   if (textHook != null) {

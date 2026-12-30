@@ -8484,3 +8484,53 @@ fn deferred_set_default_font_marks_scene_dirty_and_publishes_glyphs() {
         "frame after deferred set_default_font must contain rasterized glyph sprites"
     );
 }
+
+#[test]
+fn deferred_set_default_font_replays_font_priority_layer_after_non_sc_game_font() {
+    use crate::text::hook::encode_text_hook;
+
+    let script = br#"*top
+[chgmsg id=adv layered=1]
+[font face="font/jp-only.ttf" size=40]
+[print data="A"]
+[stop]
+"#;
+    let (mut session, epoch, mut host) = playback_project(script);
+    host.asset("font/jp-only.ttf", &test_font());
+    let priority_hook = encode_text_hook(true, &[], &[], &[("A", "A这")]);
+    session.set_text_hook(epoch, &priority_hook).unwrap();
+
+    // Boot before deferred default font arrives: JP-only game font rasterizes "A" (non-empty text_buffer)
+    // while SC glyph "这" is missing.
+    drive_display_snapshot(&mut session, &mut host, playback_frame(1, 0));
+    let before_adv = session.scene.as_ref().unwrap().layer_glyph_advances("adv");
+    assert!(
+        !before_adv.is_empty(),
+        "expected JP-only fallback to rasterize partial text before default font arrives"
+    );
+    let before_frame = session.frames.latest_snapshot().unwrap().render_frame_id;
+
+    // When deferred default font arrives later, font_priority must switch to DEFAULT_FACE and replay
+    // the active dialogue layer so SC glyphs are rasterized with the default SC font (advance 900*40/1000=36).
+    session
+        .set_default_font(epoch, &synthetic_sc_font_with_advance(900))
+        .unwrap();
+    let p = session.step_queued_frame(playback_frame(50, 800)).unwrap();
+    assert_eq!(p, ScriptIoProgress::Event);
+    session.publish_frame(p).unwrap();
+
+    let after_frame = session.frames.latest_snapshot().unwrap().render_frame_id;
+    assert!(
+        after_frame > before_frame,
+        "deferred set_default_font must publish a fresh frame after replaying font_priority layer"
+    );
+    let after_adv = session.scene.as_ref().unwrap().layer_glyph_advances("adv");
+    assert_eq!(after_adv.len(), 2);
+    assert_eq!(after_adv[0].0, "A");
+    assert_eq!(after_adv[1].0, "这");
+    assert!(
+        (after_adv[1].1 - 36.0).abs() < 0.5,
+        "replayed SC glyph must use DEFAULT_FACE advance 36.0, got {}",
+        after_adv[1].1
+    );
+}
