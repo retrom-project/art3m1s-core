@@ -8534,3 +8534,60 @@ fn deferred_set_default_font_replays_font_priority_layer_after_non_sc_game_font(
         after_adv[1].1
     );
 }
+
+#[test]
+fn deferred_set_default_font_preserves_scetween_reveal_visibility() {
+    // Case 1: Already-revealed bundled-font dialogue with scetween fade-in (like meikuraS).
+    let bundled_script = br#"*top
+[chgmsg id=adv layered=1]
+[scetween mode=init type=in]
+[scetween mode=add type=in param=alpha ease=none time=200 delay=20 diff=-255]
+[font face="font/game.ttf" size=40]
+[print data="AB"]
+[stop]
+"#;
+    let (mut session, epoch, mut host) = playback_project(bundled_script);
+    host.asset("font/game.ttf", &test_font());
+    drive_display_snapshot(&mut session, &mut host, playback_frame(1, 0));
+    let p_done = session.step_queued_frame(playback_frame(2, 500)).unwrap();
+    session.publish_frame(p_done).unwrap();
+    let before = session.frames.latest_snapshot().unwrap();
+    assert!(
+        before.sprites.len() >= 2 && before.sprites.iter().all(|s| s.opacity >= 0.99),
+        "expected fully revealed glyph sprites before default font arrives, got {:?}",
+        before.sprites.iter().map(|s| s.opacity).collect::<Vec<_>>()
+    );
+
+    session.set_default_font(epoch, &test_font()).unwrap();
+    let p_after = session.step_queued_frame(playback_frame(3, 516)).unwrap();
+    session.publish_frame(p_after).unwrap();
+    let after = session.frames.latest_snapshot().unwrap();
+    assert!(
+        after.sprites.len() >= 2 && after.sprites.iter().all(|s| s.opacity >= 0.99),
+        "replaying already-revealed scetween layer after deferred default font must keep sprites opaque, got {:?}",
+        after.sprites.iter().map(|s| s.opacity).collect::<Vec<_>>()
+    );
+
+    // Case 2: Fontless dialogue with scetween fade-in (text_buffer was empty before default font).
+    let fontless_script = br#"*top
+[chgmsg id=adv layered=1]
+[scetween mode=init type=in]
+[scetween mode=add type=in param=alpha ease=none time=200 delay=20 diff=-255]
+[font size=40]
+[print data="AB"]
+[stop]
+"#;
+    let (mut session2, epoch2, mut host2) = playback_project(fontless_script);
+    drive_display_snapshot(&mut session2, &mut host2, playback_frame(1, 0));
+    assert!(session2.frames.latest_snapshot().unwrap().sprites.is_empty());
+
+    session2.set_default_font(epoch2, &test_font()).unwrap();
+    let p2 = session2.step_queued_frame(playback_frame(2, 500)).unwrap();
+    session2.publish_frame(p2).unwrap();
+    let after2 = session2.frames.latest_snapshot().unwrap();
+    assert!(
+        after2.sprites.len() >= 2 && after2.sprites.iter().all(|s| s.opacity >= 0.99),
+        "fontless scetween layer replayed after deferred default font must render visibly opaque, got {:?}",
+        after2.sprites.iter().map(|s| s.opacity).collect::<Vec<_>>()
+    );
+}

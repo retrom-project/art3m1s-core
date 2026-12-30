@@ -623,6 +623,7 @@ impl SceneProjection {
                 saved_links,
                 saved_hidden,
                 saved_reveal_index,
+                saved_reveal_clock_ms,
                 saved_reveal_pending,
             )) = self.text.renderer.font_state_mut().layers.get_mut(&id).map(|layer| {
                 let tags = std::mem::take(&mut layer.page_tags);
@@ -636,6 +637,7 @@ impl SceneProjection {
                 let saved_links = std::mem::take(&mut layer.links);
                 let saved_hidden = layer.text_hidden;
                 let saved_reveal_index = layer.reveal_index;
+                let saved_reveal_clock_ms = layer.reveal_clock_ms;
                 let saved_reveal_pending = layer.reveal_pending;
                 layer.font = if saved_page_font.is_empty() {
                     saved_font.clone()
@@ -657,6 +659,7 @@ impl SceneProjection {
                     saved_links,
                     saved_hidden,
                     saved_reveal_index,
+                    saved_reveal_clock_ms,
                     saved_reveal_pending,
                 )
             }) else {
@@ -689,8 +692,21 @@ impl SceneProjection {
                 if !saved_reveal_pending {
                     layer.reveal_index = layer.text_buffer.len();
                     layer.reveal_pending = false;
+                    let max_total: u64 = layer
+                        .scetween
+                        .iter()
+                        .filter(|c| c.mode.is_entrance() != layer.text_hidden)
+                        .map(|c| {
+                            (layer.text_buffer.len().saturating_sub(1) as u64)
+                                .saturating_mul(c.delay_per_char)
+                                .saturating_add(c.time_per_char)
+                        })
+                        .max()
+                        .unwrap_or(0);
+                    layer.reveal_clock_ms = saved_reveal_clock_ms.max(max_total);
                 } else {
                     layer.reveal_index = saved_reveal_index.min(layer.text_buffer.len());
+                    layer.reveal_clock_ms = saved_reveal_clock_ms;
                     layer.reveal_pending = true;
                 }
             }
